@@ -1,0 +1,16 @@
+# Extracted game assets / large binaries (kept out of git; use tools/ to regenerate)
+work/
+*.iso
+*.BF
+*.BIN
+*.bin
+# Build outputs
+build/
+.gradle/
+local.properties
+*.apk
+*.aab
+.cxx/
+# REA evidence
+analysis/evidence/*.json
+!analysis/evidence/.gitkeep
