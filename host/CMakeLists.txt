@@ -4,19 +4,40 @@ project(gameport_host LANGUAGES C CXX)
 # Host side test harness for the PSP runtime.
 #
 # The Android build compiles the same sources for arm64-v8a; this build
-# compiles them for the development machine so the loader can be exercised
-# against the real decrypted module.
+# compiles them for the development machine so the loader and the CPU core
+# can be exercised against the real decrypted module.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_executable(psp_loader_test
-    psp_loader_test.cpp
+set(PSP_SOURCES
     ../app/src/main/cpp/psp/memory.cpp
     ../app/src/main/cpp/psp/elf.cpp
     ../app/src/main/cpp/psp/module.cpp
     ../app/src/main/cpp/psp/nid.cpp
+    ../app/src/main/cpp/psp/cpu.cpp
+    ../app/src/main/cpp/psp/vfpu.cpp
+    ../app/src/main/cpp/psp/hle.cpp
+    ../app/src/main/cpp/psp/api_kernel.cpp
+    ../app/src/main/cpp/psp/api_io.cpp
+    ../app/src/main/cpp/psp/api_graphic.cpp
+    ../app/src/main/cpp/psp/api_audio.cpp
+    ../app/src/main/cpp/psp/api_media.cpp
+    ../app/src/main/cpp/psp/api_utility.cpp
+)
+
+add_executable(psp_loader_test
+    psp_loader_test.cpp
+    ${PSP_SOURCES}
 )
 
 target_include_directories(psp_loader_test PRIVATE ../app/src/main/cpp)
 target_compile_options(psp_loader_test PRIVATE -Wall -Wextra)
+
+add_executable(psp_cpu_test
+    psp_cpu_test.cpp
+    ${PSP_SOURCES}
+)
+
+target_include_directories(psp_cpu_test PRIVATE ../app/src/main/cpp)
+target_compile_options(psp_cpu_test PRIVATE -Wall -Wextra)

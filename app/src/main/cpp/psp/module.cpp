@@ -128,7 +128,15 @@ bool ModuleLoader::applyRelocations(Memory &memory, const ElfFile &elf,
                 u32 full = (value & 0xFFFF) << 16;
                 full += static_cast<u32>(low);
                 full += relocateTo;
-                const u16 high = static_cast<u16>(full >> 16);
+                // The instruction that consumes the low half is normally
+                // an `addiu`, which sign extends its immediate. The high
+                // half therefore has to be rounded up by one whenever the
+                // low half is negative, otherwise the pair addresses a
+                // location 64 KiB below the one the linker meant. This is
+                // what the PSP firmware does.
+                const s32 lowOut = static_cast<s32>(static_cast<s16>(full & 0xFFFF));
+                const u32 rounded = full - static_cast<u32>(lowOut);
+                const u16 high = static_cast<u16>(rounded >> 16);
                 value = (value & 0xFFFF0000u) | high;
                 break;
             }
@@ -331,10 +339,37 @@ bool ModuleLoader::load(Memory &memory, const u8 *data, size_t size,
         return false;
     }
     module.importStubCount = module.totalImportedSymbols();
+
+    // Flatten the import table so that every symbol has a stable index.
+    for (const ImportLibrary &library : module.imports) {
+        for (u32 i = 0; i < library.numFuncs; ++i) {
+            module.importStubs.push_back(library.stubAddress + i * 8);
+            module.importNids.push_back(library.nids[i]);
+        }
+    }
     module.entryPoint = baseAddress + elf.entry();
 
     *out = std::move(module);
     return true;
+}
+
+u32 patchImportStubs(Memory &memory, const LoadedModule &module) {
+    u32 patched = 0;
+    for (u32 index = 0; index < module.importStubs.size(); ++index) {
+        const u32 address = module.importStubs[index];
+        if (address == 0) {
+            continue;
+        }
+        // The syscall instruction carries a twenty bit code in bits 6..25.
+        const u32 code = kHleSyscallBase + index;
+        const u32 instruction = 0x0000000Cu | (code << 6);
+        memory.write32(address, instruction);
+        // The second word of the stub was a nop and is never reached, but it
+        // is cleared so that a stray jump into it cannot do anything.
+        memory.write32(address + 4, 0);
+        ++patched;
+    }
+    return patched;
 }
 
 } // namespace psp

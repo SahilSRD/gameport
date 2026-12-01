@@ -45,6 +45,14 @@ inline void store32(u8 *p, u32 v) {
     p[3] = static_cast<u8>(v >> 24);
 }
 
+// The syscall codes at or above this value are calls into the HLE host.
+//
+// The module loader replaces every import stub with a `syscall` instruction
+// whose code is `kHleSyscallBase + index`, where the index is the position
+// of the imported symbol in the module's import table. The offset keeps the
+// trap apart from the game's own use of the instruction.
+constexpr u32 kHleSyscallBase = 0x1000;
+
 } // namespace psp
 } // namespace gameport
 

@@ -69,6 +69,12 @@ struct LoadedModule {
     u32 appliedRelocations = 0;
     u32 importStubCount = 0;
 
+    // Every imported symbol in one flat list, in the order the import table
+    // presents them. The index into these lists is the index the module
+    // loader uses when it turns a stub into a syscall trap.
+    std::vector<u32> importStubs;
+    std::vector<u32> importNids;
+
     u32 totalImportedSymbols() const {
         u32 total = 0;
         for (const ImportLibrary &library : imports) {
@@ -104,6 +110,16 @@ class ModuleLoader {
                          const ModuleInfo &info, std::vector<ImportLibrary> *out,
                          std::string *error);
 };
+
+// Replaces the import stubs of a loaded module with a syscall trap, so that
+// the CPU core can hand the call to the host.
+//
+// The trap is the `syscall` instruction with the import index in its code
+// field; the index is offset by kHleSyscallBase so that it cannot be
+// confused with a real syscall.
+//
+// Returns the number of stubs that were patched.
+u32 patchImportStubs(Memory &memory, const LoadedModule &module);
 
 } // namespace psp
 } // namespace gameport
