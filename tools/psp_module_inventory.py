@@ -65,12 +65,23 @@ PSP_LIB_NAMES = {
     "sceMpeg": "MPEG (sceMpeg)",
     "scePsmfPlayer": "PSMF video player (scePsmfPlayer)",
     "sceAtrac3plus": "ATRAC3+ audio (sceAtrac3plus)",
+    "sceAudio": "Audio output (sceAudio)",
     "sceRtc": "Real-time clock (sceRtc)",
     "sceUmdUser": "UMD (sceUmdUser)",
     "sceUtility": "Utility (sceUtility)",
     "sceUsb": "USB (sceUsb)",
     "scePower": "Power (scePower)",
     "sceImpose": "Impose / dialogs (sceImpose)",
+    "sceSasCore": "SAS audio engine (sceSasCore)",
+    "IoFileMgrForUser": "File I/O (IoFileMgrForUser)",
+    "Kernel_Library": "Kernel services (Kernel_Library)",
+    "LoadExecForUser": "Module loading (LoadExecForUser)",
+    "ModuleMgrForUser": "Module management (ModuleMgrForUser)",
+    "StdioForUser": "Standard I/O (StdioForUser)",
+    "SysMemUserForUser": "Memory allocation (SysMemUserForUser)",
+    "ThreadManForUser": "Threads and semaphores (ThreadManForUser)",
+    "UtilsForUser": "Utility routines (UtilsForUser)",
+    "sceSuspendForUser": "Power ticks (sceSuspendForUser)",
 }
 
 
@@ -162,6 +173,27 @@ class Elf32:
             return b""
         return self.data[section["offset"] : section["offset"] + section["size"]]
 
+    def section_name(self, address: int) -> str:
+        """Return the name of the section containing a virtual address."""
+        for section in self.sections:
+            start = section["addr"]
+            if start and start <= address < start + section["size"]:
+                return section["name"]
+        return ""
+
+    def c_string(self, address: int) -> str:
+        """Read a NUL-terminated string at a virtual address."""
+        for section in self.sections:
+            start = section["addr"]
+            if not start or not (start <= address < start + section["size"]):
+                continue
+            offset = section["offset"] + (address - start)
+            end = self.data.find(b"\x00", offset)
+            if end < 0:
+                return ""
+            return self.data[offset:end].decode("latin-1")
+        return ""
+
 
 def mips_abi_flags(elf: Elf32) -> dict | None:
     for section in elf.sections:
@@ -190,12 +222,26 @@ def mips_abi_flags(elf: Elf32) -> dict | None:
     return None
 
 
+# A ".sceStub.text.*" stub is 8 bytes: a 32-bit jump target followed by a
+# 32-bit delay-slot / padding word.
+STUB_SIZE = 8
+
+# A ".lib.stub" record is 20 bytes: name pointer, flags, count, NID pointer
+# and stub-section pointer.
+LIB_STUB_RECORD_SIZE = 20
+
+
 def imported_libraries(elf: Elf32) -> list[dict]:
     """Group the .sceStub.* sections by PSP library.
 
     The PSP linker emits one stub group per imported library; the group
     name is the library name (sceGe_user, sceDisplay, ...) and the group
-    contains one small stub per imported symbol.
+    contains one 8-byte stub per imported symbol.
+
+    The authoritative symbol count comes from the ".lib.stub" table, whose
+    20-byte records name the library, its flags, the number of symbols it
+    contributes, and the pointer to its first NID. Counting the stub
+    sections directly gives the same answer but no library metadata.
     """
     groups: dict[str, dict] = {}
     for section in elf.sections:
@@ -204,21 +250,45 @@ def imported_libraries(elf: Elf32) -> list[dict]:
             continue
         library = name[len(".sceStub.text.") :]
         blob = elf.section_data(section)
-        # Each stub is 16 bytes: 4 byte jump target / NID slot, followed by
-        # a delay slot and padding. Count them and collect the slot values.
-        count = len(blob) // 16 if len(blob) % 16 == 0 else len(blob) // 4
-        slots = []
-        for i in range(0, len(blob) - 3, 4):
-            value = struct.unpack_from("<I", blob, i)[0]
-            slots.append(value)
+        stubs = []
+        for i in range(0, len(blob) - STUB_SIZE + 1, STUB_SIZE):
+            stub, delay = struct.unpack_from("<II", blob, i)
+            stubs.append({"stub_address": stub, "delay_slot": delay})
         entry = groups.setdefault(
             library,
-            {"library": library, "section": name, "bytes": 0, "stubs": 0, "slots": []},
+            {
+                "library": library,
+                "section": name,
+                "bytes": 0,
+                "stubs": 0,
+                "stub_list": [],
+                "flags": None,
+            },
         )
         entry["bytes"] += len(blob)
-        entry["stubs"] += count
-        entry["slots"].extend(slots)
+        entry["stubs"] += len(stubs)
+        entry["stub_list"].extend(stubs)
+
+    # Overlay the metadata from the ".lib.stub" table, which is the
+    # linker's own record of what each library contributes.
+    lib_stub = next((s for s in elf.sections if s["name"] == ".lib.stub"), None)
+    if lib_stub is not None:
+        blob = elf.section_data(lib_stub)
+        for i in range(0, len(blob) - LIB_STUB_RECORD_SIZE + 1, LIB_STUB_RECORD_SIZE):
+            name_ptr, flags, count_word, nid_ptr, stub_ptr = struct.unpack_from(
+                "<IIIII", blob, i
+            )
+            library = elf.section_name(stub_ptr)
+            library = library.replace(".sceStub.text.", "")
+            entry = groups.get(library)
+            if entry is None:
+                continue
+            entry["flags"] = f"0x{flags:08X}"
+            entry["symbol_count"] = count_word >> 16
+            entry["nid_pointer"] = f"0x{nid_ptr:08X}"
+
     for entry in groups.values():
+        entry.setdefault("symbol_count", entry["stubs"])
         entry["description"] = PSP_LIB_NAMES.get(entry["library"], "unknown PSP library")
     return sorted(groups.values(), key=lambda item: item["library"])
 
@@ -423,11 +493,15 @@ def main() -> int:
         )
     print()
     print("imported PSP libraries:")
+    total_symbols = 0
     for entry in libraries:
+        total_symbols += entry["symbol_count"]
+        flags = entry["flags"] or "-"
         print(
-            f"  {entry['library']:<18} {entry['stubs']:>4} stubs  "
-            f"0x{entry['bytes']:>6x} bytes  {entry['description']}"
+            f"  {entry['library']:<18} {entry['symbol_count']:>4} symbols  "
+            f"0x{entry['bytes']:>6x} bytes  flags={flags:<12} {entry['description']}"
         )
+    print(f"  {'TOTAL':<18} {total_symbols:>4} symbols")
     print()
     print("relocations by target section:")
     for name, info in report["relocations"]["per_target_section"].items():

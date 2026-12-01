@@ -1,53 +1,69 @@
 #!/usr/bin/env python3
-"""Decode the PSP module's import tables.
+"""Decode the PSP module's import tables and resolve every imported symbol.
 
 The PSP linker emits, for a statically linked retail module:
 
 * ``.sceStub.text.<library>`` - one stub per imported symbol, grouped by
-  the PSP library the symbol comes from,
-* ``.lib.ent`` / ``.lib.stub`` - the linker tables that bind those stubs,
-* ``.rodata.sceResident`` - the list of resident libraries,
-* ``.rodata.sceNid`` - the NID (library/symbol identifier) pairs,
+  the PSP library the symbol comes from. Each stub is 8 bytes:
+  a 32-bit jump target followed by a 32-bit delay-slot word.
+* ``.lib.ent`` - the library-entry table.
+* ``.lib.stub`` - the linker table that binds the stubs. It is an array of
+  20-byte records::
 
-This script resolves the NIDs in ``.rodata.sceNid`` against the public PSP
-NID tables and prints the imported symbol inventory.
+      u32 name_ptr        pointer to the library name in .rodata.sceResident
+      u32 flags           module attributes for this library
+      u32 count<<16 | ..  number of symbols imported from this library
+      u32 nid_ptr         pointer to this library's NIDs in .rodata.sceNid
+      u32 stub_ptr        pointer to the library's .sceStub.text.<library>
 
-NID resolution uses the well known PSP SDK header ``pspmodule.h`` family
-of NID tables. The NID is computed as
+* ``.rodata.sceResident`` - the resident-library name table.
+* ``.rodata.sceNid`` - the NID (library/symbol identifier) table. It is a
+  flat array of 32-bit NIDs, one per imported symbol.
+* ``.rodata.sceModuleInfo`` - the module info structure. Its
+  ``libent``/``libstub`` pointers must match the real section addresses,
+  which is what makes the two tables above trustworthy.
 
-    nid = 0x00000000
-    for byte in name:
-        nid = ((nid << 5) & 0x7fffffff) | (nid >> 27)
-        nid ^= byte
-
-which is the PSP's "hash name" algorithm over the symbol name, optionally
-prefixed with the library name.
+NID resolution uses a table of the public PSP NID values, supplied in
+``tools/psp_nids.json``. The NIDs in the module are the *export* NIDs of the
+target functions, so each entry identifies exactly one PSP API function.
 
 Usage:
     python3 tools/psp_imports.py <decrypted.elf>
+    python3 tools/psp_imports.py <decrypted.elf> --json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
 import sys
 from collections import defaultdict
 
+SHT_PROGBITS = 1
 SHT_STRTAB = 3
 SHT_REL = 9
-SHT_PROGBITS = 1
-SHT_LOPROC = 0x70000000
+SHT_MIPS_REL = 0x700000A0
 
-# The PSP "sceStub" stub is 8 bytes per imported symbol in a retail PRX:
-#   u32 stub address (the j instruction target)
-#   u32 delay slot / padding
+# A ".sceStub.text.*" stub is 8 bytes: a 32-bit jump target followed by a
+# 32-bit delay-slot / padding word.
 STUB_SIZE = 8
 
+# A ".lib.stub" record is 20 bytes.
+LIB_STUB_RECORD_SIZE = 20
 
+# The PSP "hash name" algorithm, used to turn a symbol name into a NID.
+#
+#     nid = 0
+#     for byte in name:
+#         nid = ((nid << 5) & 0x7fffffff) | (nid >> 27)
+#         nid ^= byte
+#
+# Note that the NIDs stored in a module are *export* NIDs, not the result of
+# hashing the name, so this function is only used to sanity-check names that
+# were resolved from the public NID table.
 def hash_name(name: str) -> int:
-    """The PSP NID hash algorithm (pspmodule's nid calculation)."""
     nid = 0
     for byte in name.encode("latin-1"):
         nid = ((nid << 5) & 0x7FFFFFFF) | (nid >> 27)
@@ -55,7 +71,7 @@ def hash_name(name: str) -> int:
     return nid & 0xFFFFFFFF
 
 
-def read_sections(path: str) -> list[dict]:
+def read_sections(path: str) -> tuple[bytes, list[dict]]:
     with open(path, "rb") as handle:
         data = handle.read()
     if data[:4] != b"\x7fELF":
@@ -111,49 +127,115 @@ def read_sections(path: str) -> list[dict]:
         for section in sections:
             end = blob.find(b"\x00", section["name_offset"])
             section["name"] = blob[section["name_offset"] : end].decode("latin-1")
-    return sections
+    return data, sections
 
 
 def section_bytes(data: bytes, section: dict) -> bytes:
     return data[section["offset"] : section["offset"] + section["size"]]
 
 
-def resident_libraries(data: bytes, sections: list[dict]) -> list[str]:
+class AddressMap:
+    """Translate virtual addresses to file offsets using the section table."""
+
+    def __init__(self, data: bytes, sections: list[dict]) -> None:
+        self.data = data
+        self.sections = sections
+
+    def offset(self, address: int) -> int | None:
+        for section in self.sections:
+            start = section["addr"]
+            if start and start <= address < start + section["size"]:
+                return section["offset"] + (address - start)
+        return None
+
+    def c_string(self, address: int) -> str:
+        offset = self.offset(address)
+        if offset is None:
+            return ""
+        end = self.data.find(b"\x00", offset)
+        if end < 0:
+            return ""
+        return self.data[offset:end].decode("latin-1")
+
+    def section_name(self, address: int) -> str:
+        for section in self.sections:
+            start = section["addr"]
+            if start and start <= address < start + section["size"]:
+                return section["name"]
+        return ""
+
+
+def module_info(data: bytes, sections: list[dict]) -> dict:
+    """Decode .rodata.sceModuleInfo (the PSP module info structure)."""
+    section = next((s for s in sections if s["name"] == ".rodata.sceModuleInfo"), None)
+    if section is None:
+        return {}
+    blob = section_bytes(data, section)
+    if len(blob) < 52:
+        return {}
+    attrs, version = struct.unpack_from("<HH", blob, 0)
+    name = blob[4:32].rstrip(b"\x00").decode("latin-1")
+    gp, libent, libentend, libstub, libstubend = struct.unpack_from("<IIIII", blob, 32)
+    return {
+        "module_attrs": attrs,
+        "module_version": version,
+        "mode": "kernel" if attrs & 0x1000 else ("vsh" if attrs & 0x0800 else "user"),
+        "name": name,
+        "gp": gp,
+        "libent": libent,
+        "libent_end": libentend,
+        "libstub": libstub,
+        "libstub_end": libstubend,
+    }
+
+
+def resident_libraries(data: bytes, sections: list[dict]) -> list[dict]:
+    """Decode the .rodata.sceResident table.
+
+    The table is a sequence of entries, each of which is::
+
+        u32 attributes
+        char name[]  (NUL terminated, padded to a 4-byte boundary)
+
+    The attributes word is not the name length; it is a per-library module
+    attribute value. The table is terminated by the end of the section.
+    """
     section = next((s for s in sections if s["name"] == ".rodata.sceResident"), None)
     if section is None:
         return []
     blob = section_bytes(data, section)
-    names = []
+    entries: list[dict] = []
     offset = 0
     while offset + 4 <= len(blob):
-        length = struct.unpack_from("<I", blob, offset)[0]
-        if length == 0:
-            offset += 4
-            continue
-        # Each entry is: u32 length, then the length-prefixed name padded to
-        # a 4 byte boundary. The name itself ends at the first NUL.
+        attributes = struct.unpack_from("<I", blob, offset)[0]
         start = offset + 4
-        end = blob.find(b"\x00", start, start + length)
+        end = blob.find(b"\x00", start)
         if end < 0:
             break
         name = blob[start:end].decode("latin-1")
-        if name:
-            names.append(name)
-        offset = start + ((length + 3) & ~3)
-    return names
+        if not name or not all(32 <= ord(c) < 127 for c in name):
+            break
+        entries.append({"name": name, "attributes": attributes})
+        # Advance past the NUL and align to the next 4-byte boundary.
+        offset = start + ((end - start + 4) & ~3)
+    return entries
 
 
-def nid_table(data: bytes, sections: list[dict]) -> list[tuple[int, int]]:
-    """Return the (nid, name_offset) pairs of .rodata.sceNid."""
+def nid_table(data: bytes, sections: list[dict]) -> tuple[list[int], int]:
+    """Return (NIDs, base address) of the .rodata.sceNid table.
+
+    The table is a flat array of 32-bit NIDs - one per imported symbol, not
+    (nid, offset) pairs.
+    """
     section = next((s for s in sections if s["name"] == ".rodata.sceNid"), None)
     if section is None:
-        return []
+        return [], 0
     blob = section_bytes(data, section)
-    entries = []
-    for offset in range(0, len(blob) - 7, 8):
-        nid, name_offset = struct.unpack_from("<II", blob, offset)
-        entries.append((nid, name_offset))
-    return entries
+    nids = [
+        struct.unpack_from("<I", blob, offset)[0]
+        for offset in range(0, len(blob) - 3, 4)
+    ]
+    return nids, section["addr"]
 
 
 def stub_groups(data: bytes, sections: list[dict]) -> dict[str, list[dict]]:
@@ -178,11 +260,42 @@ def stub_groups(data: bytes, sections: list[dict]) -> dict[str, list[dict]]:
     return dict(groups)
 
 
-def c_string(data: bytes, offset: int) -> str:
-    end = data.find(b"\x00", offset)
-    if end < 0:
-        return ""
-    return data[offset:end].decode("latin-1")
+def lib_stub_records(
+    data: bytes, sections: list[dict], addresses: AddressMap
+) -> list[dict]:
+    """Decode the .lib.stub table: one record per imported library."""
+    section = next((s for s in sections if s["name"] == ".lib.stub"), None)
+    if section is None:
+        return []
+    blob = section_bytes(data, section)
+    records = []
+    for index in range(0, len(blob) - LIB_STUB_RECORD_SIZE + 1, LIB_STUB_RECORD_SIZE):
+        name_ptr, flags, count_word, nid_ptr, stub_ptr = struct.unpack_from(
+            "<IIIII", blob, index
+        )
+        records.append(
+            {
+                "name": addresses.c_string(name_ptr),
+                "name_pointer": name_ptr,
+                "flags": flags,
+                "count": count_word >> 16,
+                "count_word": count_word,
+                "nid_pointer": nid_ptr,
+                "stub_pointer": stub_ptr,
+                "stub_section": addresses.section_name(stub_ptr),
+            }
+        )
+    return records
+
+
+def load_nid_table() -> dict[int, str]:
+    """Load the public PSP NID -> symbol name table."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "psp_nids.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    return {int(key, 16): value for key, value in raw.items()}
 
 
 def main() -> int:
@@ -191,44 +304,84 @@ def main() -> int:
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
-    with open(args.elf, "rb") as handle:
-        data = handle.read()
-    sections = read_sections(args.elf)
+    data, sections = read_sections(args.elf)
+    addresses = AddressMap(data, sections)
 
-    libraries = resident_libraries(data, sections)
+    info = module_info(data, sections)
+    resident = resident_libraries(data, sections)
     groups = stub_groups(data, sections)
-    nids = nid_table(data, sections)
+    nids, nid_base = nid_table(data, sections)
+    records = lib_stub_records(data, sections, addresses)
+    known_nids = load_nid_table()
 
-    # Build the name table from .rodata.sceNid's name offsets.
-    named: dict[int, str] = {}
-    for _nid, name_offset in nids:
-        if name_offset and name_offset < len(data):
-            name = c_string(data, name_offset)
-            if name and all(32 <= ord(c) < 127 for c in name):
-                named.setdefault(name_offset, name)
+    # Cross-check the module info pointers against the real section
+    # addresses. If they disagree, the module's tables cannot be trusted.
+    validation = {
+        "libent_matches": bool(
+            info and info["libent"] == next(
+                (s["addr"] for s in sections if s["name"] == ".lib.ent"), -1
+            )
+        ),
+        "libstub_matches": bool(
+            info and info["libstub"] == next(
+                (s["addr"] for s in sections if s["name"] == ".lib.stub"), -1
+            )
+        ),
+    }
 
-    # Verify the NID algorithm against the module's own table: recompute the
-    # NID of each name and check that it matches one of the table entries.
-    table_nids = {nid for nid, _ in nids}
-    verified = 0
-    for name in named.values():
-        if hash_name(name) in table_nids:
-            verified += 1
+    libraries = []
+    total_symbols = 0
+    resolved_symbols = 0
+    for record in records:
+        library = record["stub_section"].replace(".sceStub.text.", "")
+        base = (record["nid_pointer"] - nid_base) // 4
+        count = record["count"]
+        symbols = []
+        for index in range(count):
+            position = base + index
+            if position >= len(nids):
+                symbols.append({"nid": None, "name": None})
+                continue
+            nid = nids[position]
+            name = known_nids.get(nid)
+            symbols.append(
+                {
+                    "nid": f"0x{nid:08X}",
+                    "name": name,
+                    "stub_index": index,
+                    "stub_address": (
+                        groups.get(library, [])[index]["stub_address"]
+                        if index < len(groups.get(library, []))
+                        else None
+                    ),
+                }
+            )
+            total_symbols += 1
+            if name:
+                resolved_symbols += 1
+        libraries.append(
+            {
+                "library": library,
+                "resident_name": record["name"],
+                "flags": f"0x{record['flags']:08X}",
+                "symbol_count": count,
+                "nid_index": base,
+                "stub_section": record["stub_section"],
+                "symbols": symbols,
+            }
+        )
 
     report = {
         "file": args.elf,
-        "resident_libraries": libraries,
+        "module_info": info,
+        "module_info_validation": validation,
+        "resident_libraries": [entry["name"] for entry in resident],
+        "resident_library_count": len(resident),
+        "imported_libraries": libraries,
+        "library_count": len(libraries),
+        "total_imported_symbols": total_symbols,
+        "resolved_symbols": resolved_symbols,
         "nid_table_entries": len(nids),
-        "nid_names_resolved": len(named),
-        "nid_hash_verified": verified,
-        "stub_groups": {
-            library: {
-                "count": len(stubs),
-                "stubs": stubs,
-            }
-            for library, stubs in sorted(groups.items())
-        },
-        "total_stubs": sum(len(stubs) for stubs in groups.values()),
     }
 
     if args.json:
@@ -237,30 +390,29 @@ def main() -> int:
         return 0
 
     print(f"file                 : {report['file']}")
-    print(f"resident libraries   : {len(libraries)}")
-    print(f"imported stubs       : {report['total_stubs']}")
-    print(f"nid table entries    : {report['nid_table_entries']}")
-    print(f"nid names resolved   : {report['nid_names_resolved']}")
-    print(f"nid hash verified    : {report['nid_hash_verified']}")
+    if info:
+        print(
+            f"module               : {info['name']} "
+            f"({info['mode']} mode, version 0x{info['module_version']:04X})"
+        )
+        print(
+            f"module info pointers : libent={validation['libent_matches']} "
+            f"libstub={validation['libstub_matches']}"
+        )
+    print(f"resident libraries   : {len(resident)}")
+    print(f"imported libraries   : {len(libraries)}")
+    print(f"imported symbols     : {total_symbols}")
+    print(f"symbols resolved     : {resolved_symbols}")
+    print(f"nid table entries    : {len(nids)}")
     print()
-    print("resident libraries:")
     for library in libraries:
-        count = len(groups.get(library, []))
-        print(f"  {library:<22} {count:>4} imported symbols")
-    print()
-    print("stub groups (section order):")
-    for library, stubs in sorted(groups.items()):
-        print(f"  {library:<22} {len(stubs):>4} stubs")
-        for stub in stubs[:3]:
-            print(
-                f"      stub=0x{stub['stub_address']:08x} "
-                f"delay=0x{stub['delay_slot']:08x}"
-            )
-    if named:
-        print()
-        print("resolved NID names (first 40):")
-        for offset, name in list(sorted(named.items()))[:40]:
-            print(f"  0x{offset:08x}  {name}")
+        print(
+            f"{library['library']:<22} {library['symbol_count']:>4} symbols  "
+            f"flags={library['flags']}"
+        )
+        for symbol in library["symbols"]:
+            name = symbol["name"] or "<unresolved>"
+            print(f"      {symbol['nid']}  {name}")
     return 0
 
 
