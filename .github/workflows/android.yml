@@ -41,7 +41,15 @@ jobs:
 
       - name: Set up the Android SDK
         # Installs the command line tools and accepts the SDK licenses.
+        #
+        # The action's default "packages" input is "tools platform-tools",
+        # but the standalone "tools" package was retired and is no longer
+        # in the SDK repository. Asking for it makes sdkmanager exit 1,
+        # which fails the whole action. Everything the build actually
+        # needs is installed by the next step.
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Cache the NDK, CMake and Gradle directories
         # The NDK r26d and CMake 3.22.1 are large downloads; reuse them between
@@ -75,6 +83,10 @@ jobs:
             echo "could not locate sdkmanager" >&2
             exit 1
           fi
+
+          # Accept the licences for any package the setup action did not
+          # already cover. "yes" answers every prompt.
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
           "$SDKMANAGER" --install \
             "platform-tools" \

@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Decrypt a retail PSP "~PSP" executable (EBOOT.BIN) into a plain ELF.
+# Decrypt a retail PSP executable into a plain ELF.
 #
-# The game's EBOOT.BIN is a PSP "type 9" module: a 0x150 byte ~PSP header
-# followed by a Kirk-encrypted ELF payload. The decryption itself is the PSP's
-# Kirk engine, implemented upstream by PPSSPP
-# (Core/ELF/PrxDecrypter.cpp and ext/libkirk).
+# Two container formats are handled:
+#
+#   ~PSP  A "type 9" module: a 0x150 byte ~PSP header followed by a
+#         Kirk-encrypted ELF payload. The game's EBOOT.BIN and the
+#         updater's EBOOT.BIN use this.
+#
+#   ~SCE  A signed-module wrapper: a 4 byte magic, a 4 byte header
+#         size, then the header itself, then an ordinary ~PSP module.
+#         The game's USRDIR/psp/module/psmf.prx uses this.
+#
+# The decryption itself is the PSP's Kirk engine, implemented upstream by
+# PPSSPP (Core/ELF/PrxDecrypter.cpp and ext/libkirk).
 #
 # This script does not vendor that GPL source. It fetches the upstream files
 # at a pinned commit into the (git-ignored) work directory, builds a small
@@ -33,6 +41,32 @@ OUTPUT="$2"
 FUSE="${3:-}"
 
 mkdir -p "$BUILD_DIR"
+
+# Pick a C and a C++ compiler. Prefer the environment, then gcc/g++, then
+# clang/clang++, so the script works on hosts that ship only one of them.
+find_compiler() { # find_compiler <env-var> <candidates...>
+  local var="$1"; shift
+  local from_env="${!var:-}"
+  if [ -n "$from_env" ] && command -v "$from_env" >/dev/null 2>&1; then
+    echo "$from_env"; return 0
+  fi
+  local candidate
+  for candidate in "$@"; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      echo "$candidate"; return 0
+    fi
+  done
+  return 1
+}
+
+CC="$(find_compiler CC gcc cc clang clang-21 || true)"
+CXX="$(find_compiler CXX g++ c++ clang++ clang++-21 || true)"
+if [ -z "$CC" ] || [ -z "$CXX" ]; then
+  echo "$0: no C/C++ compiler found (tried \$CC/\$CXX, gcc, g++, cc, c++, clang, clang++)" >&2
+  exit 1
+fi
+echo "==> using C compiler:   $CC"
+echo "==> using C++ compiler: $CXX"
 
 if [ ! -x "$BUILD_DIR/pspdecrypt" ]; then
   echo "==> building the PSP PRX decryptor (upstream PPSSPP @$PPSSPP_REF)"
@@ -111,16 +145,50 @@ int main(int argc, char **argv) {
 EOF
 
   ( cd "$BUILD_DIR/src" \
-    && g++ -O2 -std=c++17 -I. -c Core/ELF/PrxDecrypter.cpp -o PrxDecrypter.o \
-    && for f in ext/libkirk/*.c; do gcc -O2 -c "$f" -o "${f%.c}.o" -I. -Iext/libkirk; done \
-    && g++ -O2 -std=c++17 -I. -c main.cpp -o main.o \
-    && g++ -O2 -o "$BUILD_DIR/pspdecrypt" main.o PrxDecrypter.o ext/libkirk/*.o )
+    && "$CXX" -O2 -std=c++17 -I. -c Core/ELF/PrxDecrypter.cpp -o PrxDecrypter.o \
+    && for f in ext/libkirk/*.c; do
+         "$CC" -O2 -c "$f" -o "${f%.c}.o" -I. -Iext/libkirk
+       done \
+    && "$CXX" -O2 -std=c++17 -I. -c main.cpp -o main.o \
+    && "$CXX" -O2 -o "$BUILD_DIR/pspdecrypt" main.o PrxDecrypter.o ext/libkirk/*.o )
 fi
 
 mkdir -p "$(dirname "$OUTPUT")"
+
+# A "~SCE" file wraps an ordinary ~PSP module behind a small header:
+#
+#   0x00  "~SCE"
+#   0x04  u32 header size (the payload starts at this offset)
+#   0x08  ...
+#   0x40  the ~PSP header, in the retail case
+#
+# Strip the wrapper first; the Kirk decryptor only understands ~PSP.
+PAYLOAD="$INPUT"
+if [ "$(head -c 4 "$INPUT")" = "~SCE" ]; then
+  HEADER_SIZE="$(
+    od -An -tu4 -N4 -j4 --endian=little "$INPUT" | tr -d '[:space:]'
+  )"
+  if [ -z "$HEADER_SIZE" ] || [ "$HEADER_SIZE" -lt 8 ]; then
+    echo "$0: $INPUT: bad ~SCE header size" >&2
+    exit 1
+  fi
+  FILE_SIZE="$(wc -c < "$INPUT")"
+  if [ "$HEADER_SIZE" -ge "$FILE_SIZE" ]; then
+    echo "$0: $INPUT: ~SCE header size $HEADER_SIZE exceeds the file size" >&2
+    exit 1
+  fi
+  echo "==> ~SCE wrapper: stripping $HEADER_SIZE header bytes"
+  PAYLOAD="$BUILD_DIR/$(basename "$INPUT").payload"
+  tail -c "+$((HEADER_SIZE + 1))" "$INPUT" > "$PAYLOAD"
+  if [ "$(head -c 4 "$PAYLOAD")" != "~PSP" ]; then
+    echo "$0: $INPUT: expected a ~PSP module at offset $HEADER_SIZE, found '$(head -c 4 "$PAYLOAD" | tr -d '\0')'" >&2
+    exit 1
+  fi
+fi
+
 if [ -n "$FUSE" ]; then
-  "$BUILD_DIR/pspdecrypt" "$INPUT" "$OUTPUT" "$FUSE"
+  "$BUILD_DIR/pspdecrypt" "$PAYLOAD" "$OUTPUT" "$FUSE"
 else
-  "$BUILD_DIR/pspdecrypt" "$INPUT" "$OUTPUT"
+  "$BUILD_DIR/pspdecrypt" "$PAYLOAD" "$OUTPUT"
 fi
 echo "==> wrote $OUTPUT"
