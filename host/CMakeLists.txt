@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.16)
+project(gameport_host LANGUAGES C CXX)
+
+# Host side test harness for the PSP runtime.
+#
+# The Android build compiles the same sources for arm64-v8a; this build
+# compiles them for the development machine so the loader can be exercised
+# against the real decrypted module.
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_executable(psp_loader_test
+    psp_loader_test.cpp
+    ../app/src/main/cpp/psp/memory.cpp
+    ../app/src/main/cpp/psp/elf.cpp
+    ../app/src/main/cpp/psp/module.cpp
+    ../app/src/main/cpp/psp/nid.cpp
+)
+
+target_include_directories(psp_loader_test PRIVATE ../app/src/main/cpp)
+target_compile_options(psp_loader_test PRIVATE -Wall -Wextra)
