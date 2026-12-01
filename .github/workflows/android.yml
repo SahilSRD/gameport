@@ -1,0 +1,83 @@
+name: Android Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ARM64 debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        # AGP 8.2.2 requires JDK 17; the Kotlin DSL in Gradle 8.2 cannot parse
+        # the version string of a newer JDK.
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Android SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.android
+          key: android-${{ runner.os }}-${{ hashFiles('app/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: android-${{ runner.os }}-
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "cmake;3.22.1" \
+            "ndk;26.3.11579264"
+
+      - name: Build debug APK
+        working-directory: app
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK
+        run: |
+          APK=app/build/outputs/apk/debug/gameport-debug.apk
+          test -f "$APK"
+          ls -la "$APK"
+          # The APK must contain exactly one ABI: arm64-v8a.
+          unzip -l "$APK" | grep 'lib/arm64-v8a/libgameport.so'
+          if unzip -l "$APK" | grep -qE 'lib/(armeabi|armeabi-v7a|x86|x86_64)/'; then
+            echo "unexpected non-arm64 ABI in APK" >&2
+            exit 1
+          fi
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameport-debug-arm64
+          path: app/build/outputs/apk/debug/gameport-debug.apk
+          if-no-files-found: error
+          retention-days: 14

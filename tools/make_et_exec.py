@@ -103,27 +103,40 @@ def main(argv: list[str]) -> int:
         return 1
 
     # Keep every original byte at its original offset: append only.
-    abi_offset = align_up(len(data), 16)
-    data.extend(b"\x00" * (abi_offset - len(data)))
-    data.extend(ABI_FLAGS)
-
+    #
+    # Layout of the appended data depends on whether the module already has
+    # a section header table. A section header table is *contiguous*: entry i
+    # lives at e_shoff + i * e_shentsize. Appending a new entry therefore
+    # means the new 40-byte header must land immediately after the existing
+    # entries, not at the end of the file.
     if e_shoff != 0 and e_shnum != 0 and e_shentsize == ELF32_SHDR_SIZE:
         # The module already carries a section header table (decrypted retail
-        # EBOOTs do). Append one more section to that table instead of
-        # replacing it, so every original section survives.
+        # EBOOTs do). Extend that table by one entry so every original
+        # section survives, and put the ABI record after the extended table.
         shoff = e_shoff
         shnum = e_shnum + 1
         table_end = shoff + e_shnum * ELF32_SHDR_SIZE
         if table_end > len(data):
             raise SystemExit(f"{src}: section table extends past end of file")
-        data.extend(b"\x00" * ELF32_SHDR_SIZE)
+        # Reserve the new entry's slot: it sits directly after entry e_shnum-1.
+        slot_offset = table_end
+        data.extend(b"\x00" * (slot_offset + ELF32_SHDR_SIZE - len(data)))
+        # The ABI record follows the extended table.
+        abi_offset = align_up(len(data), 16)
+        data.extend(b"\x00" * (abi_offset - len(data)))
+        data.extend(ABI_FLAGS)
     else:
+        # No section header table: build a fresh one at the end of the file.
+        abi_offset = align_up(len(data), 16)
+        data.extend(b"\x00" * (abi_offset - len(data)))
+        data.extend(ABI_FLAGS)
         shoff = align_up(len(data), 4)
         data.extend(b"\x00" * (shoff - len(data)))
         # Section 0: SHT_NULL (mandatory placeholder).
         data.extend(struct.pack(
             "<IIIIIIIIII", SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0
         ))
+        slot_offset = len(data)
         shnum = 2
 
     # The .MIPS.abiflags section points at the 24-byte ABI record.
@@ -140,7 +153,7 @@ def main(argv: list[str]) -> int:
         4,              # sh_addralign
         40,             # sh_entsize
     )
-    data.extend(shdr_abiflags)
+    data[slot_offset:slot_offset + ELF32_SHDR_SIZE] = shdr_abiflags
 
     # ELF header updates: ET_EXEC, section table, segment count unchanged.
     struct.pack_into("<H", data, 16, ET_EXEC)

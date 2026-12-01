@@ -4,6 +4,8 @@ work/
 *.BF
 *.BIN
 *.bin
+# Extracted sound packages / decoded WAVs (regenerate with tools/extract_sound.py)
+sound_out/
 # Build outputs
 build/
 .gradle/
@@ -11,6 +13,9 @@ local.properties
 *.apk
 *.aab
 .cxx/
+# Python bytecode
+__pycache__/
+*.pyc
 # REA evidence
 analysis/evidence/*.json
 !analysis/evidence/.gitkeep
