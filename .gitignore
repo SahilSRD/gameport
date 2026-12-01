@@ -16,6 +16,9 @@ local.properties
 # Python bytecode
 __pycache__/
 *.pyc
-# REA evidence
+# Raw REA evidence dumps (regenerate with tools/rea_x64.sh analyze).
+# The curated overview is kept: it holds only structural metadata and
+# aggregate counts, and it is the evidence cited by analysis/ifrit_engine.md.
 analysis/evidence/*.json
 !analysis/evidence/.gitkeep
+!analysis/evidence/ifrit_overview.json

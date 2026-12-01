@@ -1,0 +1,14 @@
+# Local build state
+/build/
+/.cxx/
+/.gradle/
+/local.properties
+
+# Packaged APKs
+*.apk
+*.aab
+
+# Game data (Prince of Persia: The Forgotten Sands, PSP) is copyrighted and is
+# installed locally only — see src/main/assets/README.md and
+# docs/ANDROID_BUILD.md. Never commit it.
+/src/main/assets/game/

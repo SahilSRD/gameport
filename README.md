@@ -11,16 +11,53 @@ Static analysis and native-port workspace for the PSP retail release
 
 | Path | Purpose |
 |---|---|
-| `tools/` | ISO extraction, bigfile unpacking, sound decoding, PSP module tools |
-| `analysis/` | REA evidence + findings (see `analysis/FINDINGS.md`) |
+| `tools/` | Decryption, module analysis, asset extraction (see `tools/README.md`) |
+| `analysis/` | Format specifications and engine findings |
 | `app/` | Android Gradle project (native ARM64 C++ core) |
-| `docs/` | Porting notes: format maps, MIPS→ARM64 strategy |
-| `.github/workflows/` | CI: APK build + analysis artifact upload |
+| `docs/` | Build and porting notes |
+| `.github/workflows/` | CI: release APK build |
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [`analysis/ifrit_engine.md`](analysis/ifrit_engine.md) | The ifrit engine: module layout, relocations, all 216 PSP imports, subsystems, port mapping |
+| [`analysis/bigfile_format.md`](analysis/bigfile_format.md) | The Jade "BIG" asset container (`IFRIT_BIN_PSP.BF`) |
+| [`analysis/sound_format.md`](analysis/sound_format.md) | The DARE sound package format and ATRAC3 extraction |
+| [`analysis/eboot_decryption.md`](analysis/eboot_decryption.md) | How `~PSP` executables are decrypted |
+| [`docs/ANDROID_BUILD.md`](docs/ANDROID_BUILD.md) | Reproducible Android build, tool-version matrix, asset install |
+| [`docs/REA_X64_LANE.md`](docs/REA_X64_LANE.md) | Running REA's Ghidra backend on a non-x86-64 host |
+| [`tools/README.md`](tools/README.md) | Tool reference and data provenance |
 
 ## Workflow
 
 ```bash
-tools/extract_iso.sh <iso> work/iso          # unpack UMD
-tools/extract_bigfile.py <IFRIT_BIN_PSP.BF> out/   # unpack Jade BIG bigfile
-tools/extract_sound.py <Packages dir> out/    # decode ATRAC3 sound packages
+# Unpack the UMD (7z, or any ISO extractor) into work/iso
+7z x "Prince of Persia - The Forgotten Sands (Asia) (En) (v1.01).iso" -owork/iso
+
+# Decrypt and analyse the main module
+tools/decrypt_eboot.sh work/iso/PSP_GAME/SYSDIR/EBOOT.BIN work/derived/ifrit.dec.elf
+python3 tools/psp_module_inventory.py work/derived/ifrit.dec.elf
+python3 tools/psp_imports.py        work/derived/ifrit.dec.elf
+python3 tools/psp_strings.py        work/derived/ifrit.dec.elf
+python3 tools/verify_engine_doc.py  work/derived/ifrit.dec.elf
+
+# Unpack the asset container and the sound packages
+python3 tools/extract_bigfile.py work/iso/PSP_GAME/USRDIR/IFRIT_BIN_PSP.BF \
+    -o work/big --extract
+python3 tools/extract_sound.py work/iso/PSP_GAME/USRDIR/sound/bin/PSP/Packages \
+    -o work/sound
+
+# Build the Android APK
+cd app && ./gradlew assembleRelease
 ```
+
+## Copyrighted material
+
+The game data — ISO, decrypted EBOOT, BIG file, sound packages — belongs to
+Ubisoft and is **never committed**. `app/.gitignore` excludes
+`app/src/main/assets/game/` so the assets can only be installed locally; see
+`app/src/main/assets/README.md` for the expected layout.
+
+What lives in this repository is original analysis: format specifications,
+decoders written from scratch, and the port's own source.
