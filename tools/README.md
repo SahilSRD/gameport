@@ -5,14 +5,17 @@ Everything here runs on a normal Linux host against files under `work/`
 
 | Tool | What it does |
 |---|---|
-| `decrypt_eboot.sh` | Decrypts a retail `~PSP` executable (EBOOT.BIN) into a plain ELF. |
+| `extract_iso.sh` | Unpacks the PSP UMD (ISO) into the working tree. |
+| `decrypt_eboot.sh` | Decrypts a retail `~PSP` or `~SCE` executable into a plain ELF, unwrapping the gzip compression some modules use. |
 | `make_et_exec.py` | Converts a PSP `ET_SCE` PRX into an `ET_EXEC` copy carrying a `SHT_MIPS_ABIFLAGS` record, so REA's Allegrex lane will accept it. |
 | `psp_module_inventory.py` | Static inventory of a decrypted module: segments, sections, relocations, imported libraries, strings. |
-| `psp_imports.py` | Decodes the module's import tables and resolves every imported symbol to a PSP API name. |
+| `psp_imports.py` | Decodes the module's import tables and resolves every imported symbol to a PSP API name. Works on modules with or without a section table. |
+| `psp_nid_hash.py` | Computes a PSP NID from a symbol name and confirms a resolution independently of the NID table. |
 | `psp_strings.py` | Extracts and categorises the printable strings embedded in a module. |
-| `psp_nids.json` | The PSP NID → symbol-name table used by `psp_imports.py` (1,764 entries). |
+| `psp_nids.json` | The PSP NID → symbol-name table used by `psp_imports.py` (1,767 entries). |
 | `scrape_psp_nids.py` | Regenerates `psp_nids.json` from the upstream PPSSPP HLE sources. |
 | `verify_engine_doc.py` | Re-derives every number in `analysis/ifrit_engine.md` and checks the document still matches the data. |
+| `verify_modules_doc.py` | The same for `analysis/psp_modules.md`, covering the updater and the PSMF modules. |
 | `extract_bigfile.py` | Extracts the Jade "BIG" asset container (`IFRIT_BIN_PSP.BF`). |
 | `extract_sound.py` | Extracts the DARE sound packages into WAV files. |
 | `rea_x64.sh` | Runs REA under `qemu-x86_64` so the Ghidra backend works on a non-x86-64 host. |
@@ -23,17 +26,41 @@ Everything here runs on a normal Linux host against files under `work/`
 ## Typical session
 
 ```bash
+tools/extract_iso.sh <image.iso> work/iso
 tools/decrypt_eboot.sh work/iso/PSP_GAME/SYSDIR/EBOOT.BIN work/derived/ifrit.dec.elf
 python3 tools/psp_module_inventory.py work/derived/ifrit.dec.elf
 python3 tools/psp_imports.py        work/derived/ifrit.dec.elf
 python3 tools/psp_strings.py        work/derived/ifrit.dec.elf
+python3 tools/psp_nid_hash.py       --check work/derived/ifrit.dec.elf
 python3 tools/verify_engine_doc.py  work/derived/ifrit.dec.elf
+python3 tools/verify_modules_doc.py
 ```
 
 `tools/psp_imports.py` and `tools/psp_module_inventory.py` are independent
 decoders that read the same import tables; their per-library counts must
-agree, and `verify_engine_doc.py` fails if the analysis document drifts away
+agree, and the two verifiers fail if an analysis document drifts away
 from what the tools report.
+
+## Reading a PSP module
+
+A retail PRX may be shipped **without a section table**, in which case
+the import tables can only be reached through the program headers:
+
+1. The `PspModuleInfo` structure is at the *first* segment's
+   `p_paddr & 0x7FFFFFFF`, which is a **file offset**.
+2. The `PT_LOAD` segments map virtual addresses to file offsets.
+3. `.lib.stub` lives between `libstub` and `libstubend`, and each record
+   points at its NID array and its stubs.
+
+`tools/psp_imports.py` does all of this automatically and reports which
+path it took:
+
+```
+import tables from   : sections     # or: segments
+```
+
+Both `libpsmfplayer.prx` and `psmf.prx` are shipped without section
+tables; see `analysis/psp_modules.md`.
 
 ---
 
@@ -63,7 +90,7 @@ python3 tools/scrape_psp_nids.py            # rewrite tools/psp_nids.json
 python3 tools/scrape_psp_nids.py --check    # verify the checked-in file
 ```
 
-The scrape yields 1,764 unique NIDs with zero conflicting names, and every
+The scrape yields 1,767 unique NIDs with zero conflicting names, and every
 one of the 216 NIDs imported by the game's main module resolves.
 
 ### A note on NID hashing
@@ -82,6 +109,35 @@ the *export* NIDs of the target functions, which are assigned by the PSP
 firmware rather than derived from the symbol name. Name resolution therefore
 requires a table of known NIDs, not a hash. `psp_imports.py` keeps the hash
 function only as a sanity check on names that were resolved from the table.
+
+### The SHA-1 NID
+
+There *is* a way to confirm a resolution independently. A PSP function's
+NID is the first four bytes of the SHA-1 hash of its symbol name, read as
+a little-endian 32-bit word:
+
+```
+nid = le32(sha1(name)[0:4])
+```
+
+`sha1("sceGeListSync")` starts `03 44 4e b4`, which is exactly the NID
+`0x03444EB4` stored in the game module. `tools/psp_nid_hash.py` applies
+this check:
+
+```bash
+python3 tools/psp_nid_hash.py --name sceGeListSync
+python3 tools/psp_nid_hash.py --check work/derived/ifrit.dec.elf
+```
+
+213 of the game's 216 imported symbols are confirmed this way. The other
+three are PPSSPP display aliases rather than the original SDK symbol
+names (`scePowerSetClockFrequency350` is the same function as
+`scePowerSetClockFrequency`). Across the whole 1,767-entry table, 1,470
+entries are confirmed; the rest are aliases or synthesised placeholders.
+
+The SHA-1 scheme is also a *resolver* for a known name: given a candidate
+name, computing its hash tells you whether it is the function behind a
+given NID.
 
 ---
 

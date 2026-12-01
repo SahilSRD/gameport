@@ -150,55 +150,70 @@ A PSP module records its imports in four cooperating structures:
 | `.lib.stub` | `0x41A6A0` | `0x1CC` | 23 × 20-byte records binding name → NID range → stubs |
 | `.sceStub.text.<lib>` | `0x419EC4`+ | ~1.2 KB | 216 × 8-byte import stubs |
 
-A `.lib.stub` record is:
+A `.lib.stub` record is the PSP SDK's `SceLibStubEntry`:
 
 ```
-u32 name_ptr        pointer to the library name in .rodata.sceResident
-u32 flags           module attributes for this library
-u32 count<<16 | ..  number of symbols imported from this library
-u32 nid_ptr         pointer to this library's first NID in .rodata.sceNid
-u32 stub_ptr        pointer to the library's .sceStub.text.<library>
+u32 name           pointer to the library name in .rodata.sceResident
+u16 version        library version
+u16 flags          module attributes
+u8  size           record size in 32-bit words (5, 6 or 7)
+u8  numVars        number of imported variables
+u16 numFuncs       number of imported functions
+u32 nidData        pointer to the library's NID array
+u32 firstSymAddr   address of the library's first import stub
+u32 varData        pointer to the variable relocation list (size >= 6)
+u32 extra          (size >= 7)
 ```
+
+The record size is **variable**, so the table cannot be walked with a fixed
+stride. In this module every record is 5 words (20 bytes), giving 23
+records in the 0x1CC-byte section.
 
 The NID pointer is the *end* of the library's NID run (the table is laid out
-back-to-front), and the record's count gives the run length. Every record was
-checked: the runs are contiguous, they tile the 216-entry NID table exactly
-once, and each count matches the byte length of the corresponding stub
-section divided by 8.
+back-to-front), and the record's `numFuncs` gives the run length. Every
+record was checked: the runs are contiguous, they tile the 216-entry NID
+table exactly once, and each count matches the byte length of the
+corresponding stub section divided by 8.
 
 **A stub is 8 bytes, not 16.** The first word is the jump target
 (`08 00 E0 03` = `j 0x03E00008`, into the stub dispatch table) and the second
 is the delay-slot / padding word.
 
+**The NID array is located by the record, not by a fixed section.** This
+module keeps all 216 NIDs in `.rodata.sceNid`, but the game's VSH updater
+module interleaves some libraries' NIDs into `.rodata.sceResident` right
+after the library name instead. A decoder that assumes every NID lives in
+`.rodata.sceNid` reads the wrong words for those libraries.
+
 ### 5.2 The 23 resident libraries
 
-All 23, with their flags and their share of the 216 symbols:
+All 23, with their version, flags and their share of the 216 symbols:
 
-| Library | Flags | Symbols | Role in the port |
-|---|---|---|---|
-| `sceGe_user` | `0x40010011` | 14 | Graphics engine — the PSP's fixed-function 3D pipeline. |
-| `sceDisplay` | `0x40010011` | 3 | Display mode and framebuffer setup. |
-| `sceCtrl` | `0x40010011` | 2 | Dual-analog controller input. |
-| `sceSuspendForUser` | `0x40000011` | 3 | Power ticks. |
-| `UtilsForUser` | `0x40010011` | 6 | `libc` time/clock, d-cache maintenance. |
-| `ThreadManForUser` | `0x40010011` | 37 | Threads, semaphores, event flags, callbacks. |
-| `SysMemUserForUser` | `0x40000011` | 6 | Partition memory allocation. |
-| `StdioForUser` | `0x40010011` | 3 | `stdin` / `stdout` / `stderr`. |
-| `ModuleMgrForUser` | `0x40010011` | 8 | Module load/unload (the `psmf.prx` loader). |
-| `LoadExecForUser` | `0x40010011` | 2 | `sceKernelExitGame`, exit callbacks. |
-| `Kernel_Library` | `0x00010011` | 8 | `memcpy`/`memset`, LW mutexes, interrupt suspend. |
-| `IoFileMgrForUser` | `0x40010011` | 17 | File I/O: open/read/write/close, directories. |
-| `sceImpose` | `0x40010011` | 2 | Language mode (EU/Japanese). |
-| `scePower` | `0x40010011` | 5 | Clock frequency control. |
-| `sceUsb` | `0x40090011` | 4 | USB device control. |
-| `sceUtility` | `0x40010011` | 15 | OSK, message dialogs, savedata. |
-| `sceUmdUser` | `0x40010011` | 6 | UMD drive access. |
-| `sceRtc` | `0x40010011` | 6 | Real-time clock. |
-| `sceAtrac3plus` | `0x00090011` | 13 | ATRAC3+ audio decoding. |
-| `sceAudio` | `0x40010011` | 13 | Audio output channels. |
-| `sceSasCore` | `0x40090011` | 27 | SAS audio engine (the actual mixer). |
-| `scePsmfPlayer` | `0x00090000` | 14 | PSMF video playback. |
-| `sceMpeg` | `0x00090011` | 2 | MPEG init/finish. |
+| Library | Version | Flags | Symbols | Role in the port |
+|---|---|---|---|---|
+| `sceGe_user` | `0x0011` | `0x4001` | 14 | Graphics engine — the PSP's fixed-function 3D pipeline. |
+| `sceDisplay` | `0x0011` | `0x4001` | 3 | Display mode and framebuffer setup. |
+| `sceCtrl` | `0x0011` | `0x4001` | 2 | Dual-analog controller input. |
+| `sceSuspendForUser` | `0x0011` | `0x4000` | 3 | Power ticks. |
+| `UtilsForUser` | `0x0011` | `0x4001` | 6 | `libc` time/clock, d-cache maintenance. |
+| `ThreadManForUser` | `0x0011` | `0x4001` | 37 | Threads, semaphores, event flags, callbacks. |
+| `SysMemUserForUser` | `0x0011` | `0x4000` | 6 | Partition memory allocation. |
+| `StdioForUser` | `0x0011` | `0x4001` | 3 | `stdin` / `stdout` / `stderr`. |
+| `ModuleMgrForUser` | `0x0011` | `0x4001` | 8 | Module load/unload (the `psmf.prx` loader). |
+| `LoadExecForUser` | `0x0011` | `0x4001` | 2 | `sceKernelExitGame`, exit callbacks. |
+| `Kernel_Library` | `0x0011` | `0x0001` | 8 | `memcpy`/`memset`, LW mutexes, interrupt suspend. |
+| `IoFileMgrForUser` | `0x0011` | `0x4001` | 17 | File I/O: open/read/write/close, directories. |
+| `sceImpose` | `0x0011` | `0x4001` | 2 | Language mode (EU/Japanese). |
+| `scePower` | `0x0011` | `0x4001` | 5 | Clock frequency control. |
+| `sceUsb` | `0x0011` | `0x4009` | 4 | USB device control. |
+| `sceUtility` | `0x0011` | `0x4001` | 15 | OSK, message dialogs, savedata. |
+| `sceUmdUser` | `0x0011` | `0x4001` | 6 | UMD drive access. |
+| `sceRtc` | `0x0011` | `0x4001` | 6 | Real-time clock. |
+| `sceAtrac3plus` | `0x0011` | `0x0009` | 13 | ATRAC3+ audio decoding. |
+| `sceAudio` | `0x0011` | `0x4001` | 13 | Audio output channels. |
+| `sceSasCore` | `0x0011` | `0x4009` | 27 | SAS audio engine (the actual mixer). |
+| `scePsmfPlayer` | `0x0000` | `0x0009` | 14 | PSMF video playback. |
+| `sceMpeg` | `0x0011` | `0x0009` | 2 | MPEG init/finish. |
 
 ### 5.3 Every imported symbol
 
@@ -339,7 +354,42 @@ each NID in `.rodata.sceNid` matches exactly one known PSP export NID.
 
 </details>
 
-### 5.4 What the import list says about the port
+### 5.4 Independent confirmation with the NID hash
+
+A PSP function's NID is the first four bytes of the SHA-1 hash of its
+symbol name, read as a little-endian 32-bit word:
+
+```
+nid = le32(sha1(name)[0:4])
+```
+
+For example `sha1("sceGeListSync")` starts `03 44 4e b4`, which is the
+NID `0x03444EB4` stored in `.rodata.sceNid`. Because the mapping is
+computed from the name, it cannot *produce* a resolution — but it can
+*confirm* one, independently of the table the resolution came from.
+
+`tools/psp_nid_hash.py --check` resolves every import and then hashes each
+resolved name:
+
+| Result | Count | Meaning |
+|---|---|---|
+| SHA-1 confirmed | **213 / 216** | The resolved name is the original SDK symbol name. |
+| Alias | 3 | PPSSPP's display name differs from the original symbol name. |
+
+The three aliases are:
+
+| NID | Resolved name | Notes |
+|---|---|---|
+| `0xEBD177D6` | `scePowerSetClockFrequency350` | The same function as `scePowerSetClockFrequency`; PPSSPP comments it as "also the same as SetClockFrequency". |
+| `0x8F2DF740` | `sceKernelStopUnloadSelfModuleWithStatus` | — |
+| `0x35669D4C` | `sceKernelSetCompiledSdkVersion600_602` | — |
+
+Applying the same check to the whole 1,767-entry NID table confirms 1,470
+entries. The remaining 297 are either display aliases or synthesised
+placeholders (PPSSPP writes entries such as `sceUsbCam_00631D06` for NIDs
+it knows but cannot name); none of them affects this module's imports.
+
+### 5.5 What the import list says about the port
 
 The symbol list is the most actionable part of this analysis, because it is
 the *complete* list of PSP services the game uses:

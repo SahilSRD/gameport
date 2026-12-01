@@ -181,6 +181,21 @@ class Elf32:
                 return section["name"]
         return ""
 
+    def section_containing(self, address: int) -> dict | None:
+        """Return the section containing a virtual address, or None."""
+        for section in self.sections:
+            start = section["addr"]
+            if start and start <= address < start + section["size"]:
+                return section
+        return None
+
+    def file_offset(self, address: int) -> int | None:
+        """Translate a virtual address into a file offset."""
+        section = self.section_containing(address)
+        if section is None:
+            return None
+        return section["offset"] + (address - section["addr"])
+
     def c_string(self, address: int) -> str:
         """Read a NUL-terminated string at a virtual address."""
         for section in self.sections:
@@ -226,66 +241,108 @@ def mips_abi_flags(elf: Elf32) -> dict | None:
 # 32-bit delay-slot / padding word.
 STUB_SIZE = 8
 
-# A ".lib.stub" record is 20 bytes: name pointer, flags, count, NID pointer
-# and stub-section pointer.
+# A ".lib.stub" record is the PSP SDK's SceLibStubEntry. The record size is
+# variable - the "size" field says how many 32-bit words it occupies - so
+# the table cannot be walked with a fixed stride.
 LIB_STUB_RECORD_SIZE = 20
 
 
 def imported_libraries(elf: Elf32) -> list[dict]:
-    """Group the .sceStub.* sections by PSP library.
+    """Group the imported symbols by PSP library.
 
-    The PSP linker emits one stub group per imported library; the group
-    name is the library name (sceGe_user, sceDisplay, ...) and the group
-    contains one 8-byte stub per imported symbol.
+    The ".lib.stub" table is the authority. Its records are the PSP SDK's
+    SceLibStubEntry::
 
-    The authoritative symbol count comes from the ".lib.stub" table, whose
-    20-byte records name the library, its flags, the number of symbols it
-    contributes, and the pointer to its first NID. Counting the stub
-    sections directly gives the same answer but no library metadata.
+        u32 name           pointer to the library name
+        u16 version        library version
+        u16 flags          module attributes
+        u8  size           record size in 32-bit words (5, 6 or 7)
+        u8  numVars        number of imported variables
+        u16 numFuncs       number of imported functions
+        u32 nidData        pointer to the library's NID array
+        u32 firstSymAddr   address of the library's first import stub
+
+    The record size is variable, so the table cannot be walked with a
+    fixed stride.
+
+    Each record's stubs live at "firstSymAddr + i * 8". A module may put
+    them in one section per library (".sceStub.text.sceGe_user") or in a
+    single combined ".sceStub.text" section, so the grouping follows the
+    record's pointer rather than the section name.
     """
     groups: dict[str, dict] = {}
-    for section in elf.sections:
-        name = section["name"]
-        if not name.startswith(".sceStub.text."):
-            continue
-        library = name[len(".sceStub.text.") :]
-        blob = elf.section_data(section)
-        stubs = []
-        for i in range(0, len(blob) - STUB_SIZE + 1, STUB_SIZE):
-            stub, delay = struct.unpack_from("<II", blob, i)
-            stubs.append({"stub_address": stub, "delay_slot": delay})
-        entry = groups.setdefault(
-            library,
-            {
-                "library": library,
-                "section": name,
-                "bytes": 0,
-                "stubs": 0,
-                "stub_list": [],
-                "flags": None,
-            },
-        )
-        entry["bytes"] += len(blob)
-        entry["stubs"] += len(stubs)
-        entry["stub_list"].extend(stubs)
-
-    # Overlay the metadata from the ".lib.stub" table, which is the
-    # linker's own record of what each library contributes.
     lib_stub = next((s for s in elf.sections if s["name"] == ".lib.stub"), None)
     if lib_stub is not None:
         blob = elf.section_data(lib_stub)
-        for i in range(0, len(blob) - LIB_STUB_RECORD_SIZE + 1, LIB_STUB_RECORD_SIZE):
-            name_ptr, flags, count_word, nid_ptr, stub_ptr = struct.unpack_from(
-                "<IIIII", blob, i
+        offset = 0
+        while offset + 12 <= len(blob):
+            name_ptr, version_flags = struct.unpack_from("<II", blob, offset)
+            version, flags = struct.unpack_from("<HH", blob, offset + 4)
+            size_words, num_vars, num_funcs = struct.unpack_from("<BBH", blob, offset + 8)
+            if size_words < 5:
+                break
+            nid_ptr, stub_ptr = struct.unpack_from("<II", blob, offset + 12)
+            library = elf.c_string(name_ptr)
+            entry = groups.setdefault(
+                library,
+                {
+                    "library": library,
+                    "section": elf.section_name(stub_ptr),
+                    "bytes": 0,
+                    "stubs": 0,
+                    "stub_list": [],
+                    "flags": None,
+                },
             )
-            library = elf.section_name(stub_ptr)
-            library = library.replace(".sceStub.text.", "")
-            entry = groups.get(library)
-            if entry is None:
-                continue
-            entry["flags"] = f"0x{flags:08X}"
-            entry["symbol_count"] = count_word >> 16
+            entry["version"] = f"0x{version:04X}"
+            entry["flags"] = f"0x{flags:04X}"
+            entry["version_flags"] = f"0x{version_flags:08X}"
+            entry["symbol_count"] = num_funcs
+            entry["variable_count"] = num_vars
             entry["nid_pointer"] = f"0x{nid_ptr:08X}"
+            entry["stub_pointer"] = f"0x{stub_ptr:08X}"
+            # Read this library's stubs from the address the record gives.
+            for index in range(num_funcs):
+                address = stub_ptr + index * STUB_SIZE
+                section = elf.section_containing(address)
+                if section is None:
+                    continue
+                file_offset = elf.file_offset(address)
+                if file_offset is None or file_offset + STUB_SIZE > len(elf.data):
+                    continue
+                stub, delay = struct.unpack_from("<II", elf.data, file_offset)
+                entry["stub_list"].append(
+                    {"stub_address": stub, "delay_slot": delay, "at": f"0x{address:08X}"}
+                )
+                entry["bytes"] += STUB_SIZE
+                entry["stubs"] += 1
+            offset += size_words * 4
+    else:
+        # No ".lib.stub" table: fall back to the stub sections themselves.
+        for section in elf.sections:
+            name = section["name"]
+            if name != ".sceStub.text" and not name.startswith(".sceStub.text."):
+                continue
+            library = name[len(".sceStub.text.") :] if name != ".sceStub.text" else ""
+            blob = elf.section_data(section)
+            entry = groups.setdefault(
+                library,
+                {
+                    "library": library,
+                    "section": name,
+                    "bytes": 0,
+                    "stubs": 0,
+                    "stub_list": [],
+                    "flags": None,
+                },
+            )
+            for i in range(0, len(blob) - STUB_SIZE + 1, STUB_SIZE):
+                stub, delay = struct.unpack_from("<II", blob, i)
+                entry["stub_list"].append(
+                    {"stub_address": stub, "delay_slot": delay, "at": f"0x{section['addr'] + i:08X}"}
+                )
+            entry["bytes"] += len(blob)
+            entry["stubs"] += len(entry["stub_list"]) - entry["stubs"]
 
     for entry in groups.values():
         entry.setdefault("symbol_count", entry["stubs"])
@@ -497,9 +554,11 @@ def main() -> int:
     for entry in libraries:
         total_symbols += entry["symbol_count"]
         flags = entry["flags"] or "-"
+        version = entry.get("version") or "-"
         print(
             f"  {entry['library']:<18} {entry['symbol_count']:>4} symbols  "
-            f"0x{entry['bytes']:>6x} bytes  flags={flags:<12} {entry['description']}"
+            f"0x{entry['bytes']:>6x} bytes  version={version} flags={flags:<8} "
+            f"{entry['description']}"
         )
     print(f"  {'TOTAL':<18} {total_symbols:>4} symbols")
     print()

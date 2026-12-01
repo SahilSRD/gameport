@@ -21,7 +21,7 @@ Provenance
   of it, and discards the source.  The result is a table of interface
   identifiers and public function names.
 
-The scraped table contains 1,764 unique NIDs with no conflicting names.
+The scraped table contains 1,767 unique NIDs with no conflicting names.
 
 Usage::
 

@@ -191,4 +191,23 @@ if [ -n "$FUSE" ]; then
 else
   "$BUILD_DIR/pspdecrypt" "$PAYLOAD" "$OUTPUT"
 fi
+
+# A module whose ~PSP header has the compression flag set (comp_attribute
+# bit 0) decrypts to a gzip stream rather than to the ELF itself. The
+# game's psmf.prx is one of those.
+if [ "$(head -c 2 "$OUTPUT" | od -An -tx1 | tr -d ' \n')" = "1f8b" ]; then
+  echo "==> payload is gzip-compressed, decompressing"
+  if command -v gzip >/dev/null 2>&1; then
+    gzip -dc "$OUTPUT" > "$OUTPUT.tmp" && mv "$OUTPUT.tmp" "$OUTPUT"
+  else
+    python3 - "$OUTPUT" <<'PY'
+import gzip, shutil, sys
+path = sys.argv[1]
+with gzip.open(path, "rb") as source, open(path + ".tmp", "wb") as target:
+    shutil.copyfileobj(source, target)
+PY
+    mv "$OUTPUT.tmp" "$OUTPUT"
+  fi
+fi
+
 echo "==> wrote $OUTPUT"

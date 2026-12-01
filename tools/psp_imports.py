@@ -134,6 +134,126 @@ def section_bytes(data: bytes, section: dict) -> bytes:
     return data[section["offset"] : section["offset"] + section["size"]]
 
 
+def read_segments(data: bytes) -> list[dict]:
+    """Read the ELF program headers."""
+    (
+        _e_type,
+        _e_machine,
+        _e_version,
+        _e_entry,
+        e_phoff,
+        _e_shoff,
+        _e_flags,
+        _e_ehsize,
+        e_phentsize,
+        e_phnum,
+        _e_shentsize,
+        _e_shnum,
+        _e_shstrndx,
+    ) = struct.unpack_from("<HHIIIIIHHHHHH", data, 16)
+    segments = []
+    for index in range(e_phnum):
+        offset = e_phoff + index * e_phentsize
+        (
+            p_type,
+            p_offset,
+            p_vaddr,
+            p_paddr,
+            p_filesz,
+            p_memsz,
+            p_flags,
+            p_align,
+        ) = struct.unpack_from("<IIIIIIII", data, offset)
+        segments.append(
+            {
+                "index": index,
+                "type": p_type,
+                "offset": p_offset,
+                "vaddr": p_vaddr,
+                "paddr": p_paddr,
+                "filesz": p_filesz,
+                "memsz": p_memsz,
+                "flags": p_flags,
+                "align": p_align,
+            }
+        )
+    return segments
+
+
+class SegmentMap:
+    """Translate virtual addresses to file offsets using the program headers.
+
+    A retail PRX may be shipped without a section table. The PSP SDK's
+    "PspModuleInfo" structure is then found at the first segment's
+    physical address, and everything the import tables reference is
+    reached through the loadable segments.
+    """
+
+    def __init__(self, data: bytes, segments: list[dict]) -> None:
+        self.data = data
+        self.segments = [s for s in segments if s["type"] == 1 and s["filesz"]]
+
+    def offset(self, address: int) -> int | None:
+        for segment in self.segments:
+            start = segment["vaddr"]
+            if start <= address < start + segment["filesz"]:
+                return segment["offset"] + (address - start)
+        return None
+
+    def c_string(self, address: int) -> str:
+        offset = self.offset(address)
+        if offset is None:
+            return ""
+        end = self.data.find(b"\x00", offset)
+        if end < 0:
+            return ""
+        return self.data[offset:end].decode("latin-1")
+
+    def u32(self, address: int) -> int | None:
+        offset = self.offset(address)
+        if offset is None or offset + 4 > len(self.data):
+            return None
+        return struct.unpack_from("<I", self.data, offset)[0]
+
+    def section_name(self, address: int) -> str:
+        """Name the segment containing an address, for reporting."""
+        for segment in self.segments:
+            start = segment["vaddr"]
+            if start <= address < start + segment["filesz"]:
+                return f"segment[{segment['index']}]"
+        return ""
+
+    def module_info(self) -> dict:
+        """Locate and decode the module info structure.
+
+        The PSP firmware looks for the module info at the first segment's
+        physical address (masked to 31 bits), which is a file offset.
+        """
+        if not self.segments:
+            return {}
+        candidate = self.segments[0]["paddr"] & 0x7FFFFFFF
+        if candidate + 52 > len(self.data):
+            return {}
+        blob = self.data[candidate : candidate + 52]
+        attrs, version = struct.unpack_from("<HH", blob, 0)
+        name = blob[4:32].rstrip(b"\x00").decode("latin-1")
+        gp, libent, libentend, libstub, libstubend = struct.unpack_from("<IIIII", blob, 32)
+        if not name or not all(32 <= ord(c) < 127 for c in name):
+            return {}
+        return {
+            "module_attrs": attrs,
+            "module_version": version,
+            "mode": "kernel" if attrs & 0x1000 else ("vsh" if attrs & 0x0800 else "user"),
+            "name": name,
+            "gp": gp,
+            "libent": libent,
+            "libent_end": libentend,
+            "libstub": libstub,
+            "libstub_end": libstubend,
+            "info_offset": candidate,
+        }
+
+
 class AddressMap:
     """Translate virtual addresses to file offsets using the section table."""
 
@@ -156,6 +276,13 @@ class AddressMap:
         if end < 0:
             return ""
         return self.data[offset:end].decode("latin-1")
+
+    def u32(self, address: int) -> int | None:
+        """Read a little-endian 32-bit word at a virtual address."""
+        offset = self.offset(address)
+        if offset is None or offset + 4 > len(self.data):
+            return None
+        return struct.unpack_from("<I", self.data, offset)[0]
 
     def section_name(self, address: int) -> str:
         for section in self.sections:
@@ -189,35 +316,44 @@ def module_info(data: bytes, sections: list[dict]) -> dict:
     }
 
 
-def resident_libraries(data: bytes, sections: list[dict]) -> list[dict]:
+def resident_libraries(
+    data: bytes, sections: list[dict], records: list[dict], addresses: AddressMap
+) -> list[dict]:
     """Decode the .rodata.sceResident table.
 
-    The table is a sequence of entries, each of which is::
+    The table holds one entry per resident PSP library::
 
         u32 attributes
         char name[]  (NUL terminated, padded to a 4-byte boundary)
 
     The attributes word is not the name length; it is a per-library module
-    attribute value. The table is terminated by the end of the section.
+    attribute value.
+
+    A name is not always followed by another name: some libraries keep
+    their NID array inline, right after the name, so a plain "read the
+    next string" scan runs into binary data. The ".lib.stub" table is the
+    authority on where the names are, so the names are taken from its
+    name pointers and the attributes word is read from the table itself.
     """
     section = next((s for s in sections if s["name"] == ".rodata.sceResident"), None)
     if section is None:
         return []
-    blob = section_bytes(data, section)
-    entries: list[dict] = []
-    offset = 0
-    while offset + 4 <= len(blob):
-        attributes = struct.unpack_from("<I", blob, offset)[0]
-        start = offset + 4
-        end = blob.find(b"\x00", start)
-        if end < 0:
-            break
-        name = blob[start:end].decode("latin-1")
-        if not name or not all(32 <= ord(c) < 127 for c in name):
-            break
-        entries.append({"name": name, "attributes": attributes})
-        # Advance past the NUL and align to the next 4-byte boundary.
-        offset = start + ((end - start + 4) & ~3)
+    entries = []
+    seen = set()
+    for record in records:
+        pointer = record["name_pointer"]
+        if pointer in seen:
+            continue
+        seen.add(pointer)
+        # The attribute word sits immediately before the name.
+        attributes = addresses.u32(pointer - 4)
+        entries.append(
+            {
+                "name": record["name"],
+                "name_pointer": pointer,
+                "attributes": f"0x{attributes:08X}" if attributes is not None else None,
+            }
+        )
     return entries
 
 
@@ -263,28 +399,74 @@ def stub_groups(data: bytes, sections: list[dict]) -> dict[str, list[dict]]:
 def lib_stub_records(
     data: bytes, sections: list[dict], addresses: AddressMap
 ) -> list[dict]:
-    """Decode the .lib.stub table: one record per imported library."""
+    """Decode the .lib.stub table: one record per imported library.
+
+    The record layout is the PSP SDK's ``SceLibStubEntry``::
+
+        u32 name           pointer to the library name
+        u16 version        library version
+        u16 flags          module attributes
+        u8  size           record size in 32-bit words (5, 6 or 7)
+        u8  numVars        number of imported variables
+        u16 numFuncs       number of imported functions
+        u32 nidData        pointer to the library's NID array
+        u32 firstSymAddr   address of the library's first import stub
+        u32 varData        pointer to the variable relocation list (size >= 6)
+        u32 extra          (size >= 7)
+
+    The record size is variable, so the table cannot be walked with a fixed
+    stride: the ``size`` field says how many 32-bit words the record
+    occupies.
+    """
     section = next((s for s in sections if s["name"] == ".lib.stub"), None)
     if section is None:
         return []
     blob = section_bytes(data, section)
+    return parse_lib_stub(blob, addresses, 0, len(blob))
+
+
+def parse_lib_stub(
+    blob: bytes, addresses, base: int, limit: int
+) -> list[dict]:
+    """Parse a run of SceLibStubEntry records.
+
+    ``base`` is the virtual address of ``blob[0]`` and ``limit`` is how
+    many bytes of ``blob`` hold records.
+    """
     records = []
-    for index in range(0, len(blob) - LIB_STUB_RECORD_SIZE + 1, LIB_STUB_RECORD_SIZE):
-        name_ptr, flags, count_word, nid_ptr, stub_ptr = struct.unpack_from(
-            "<IIIII", blob, index
-        )
+    offset = 0
+    while offset + 12 <= limit:
+        name_ptr, version_flags = struct.unpack_from("<II", blob, offset)
+        version, flags = struct.unpack_from("<HH", blob, offset + 4)
+        size_words, num_vars, num_funcs = struct.unpack_from("<BBH", blob, offset + 8)
+        if size_words < 5:
+            # A zero or nonsensical size would loop forever.
+            break
+        nid_ptr, stub_ptr = struct.unpack_from("<II", blob, offset + 12)
+        var_data = 0
+        extra = 0
+        if size_words >= 6 and offset + 20 <= limit:
+            var_data, = struct.unpack_from("<I", blob, offset + 20)
+        if size_words >= 7 and offset + 24 <= limit:
+            extra, = struct.unpack_from("<I", blob, offset + 24)
         records.append(
             {
                 "name": addresses.c_string(name_ptr),
                 "name_pointer": name_ptr,
+                "version": version,
                 "flags": flags,
-                "count": count_word >> 16,
-                "count_word": count_word,
+                "version_flags": version_flags,
+                "size_words": size_words,
+                "num_vars": num_vars,
+                "num_funcs": num_funcs,
                 "nid_pointer": nid_ptr,
                 "stub_pointer": stub_ptr,
-                "stub_section": addresses.section_name(stub_ptr),
+                "var_pointer": var_data,
+                "extra": extra,
+                "record_offset": base + offset,
             }
         )
+        offset += size_words * 4
     return records
 
 
@@ -308,11 +490,28 @@ def main() -> int:
     addresses = AddressMap(data, sections)
 
     info = module_info(data, sections)
-    resident = resident_libraries(data, sections)
-    groups = stub_groups(data, sections)
-    nids, nid_base = nid_table(data, sections)
     records = lib_stub_records(data, sections, addresses)
+    resident = resident_libraries(data, sections, records, addresses)
+    nids, nid_base = nid_table(data, sections)
     known_nids = load_nid_table()
+    source = "sections"
+
+    if not records:
+        # No section table: this is a stripped PRX. Fall back to the
+        # program headers, which is how the PSP firmware itself finds the
+        # module info.
+        segments = read_segments(data)
+        segment_map = SegmentMap(data, segments)
+        info = segment_map.module_info() or info
+        if info:
+            source = "segments"
+            addresses = segment_map
+            start = info["libstub"]
+            end = info["libstub_end"]
+            offset = segment_map.offset(start)
+            if offset is not None and end > start:
+                blob = data[offset : offset + (end - start)]
+                records = parse_lib_stub(blob, segment_map, start, len(blob))
 
     # Cross-check the module info pointers against the real section
     # addresses. If they disagree, the module's tables cannot be trusted.
@@ -328,31 +527,43 @@ def main() -> int:
             )
         ),
     }
+    if source == "segments":
+        # Without a section table the pointers cannot be compared against
+        # section addresses; instead check that they are ordered and lie
+        # inside the loadable segments. A zero-length table is
+        # legitimate: a module that imports nothing has libstub ==
+        # libstubend.
+        validation = {
+            "libent_matches": bool(
+                info and info["libent"] <= info["libent_end"]
+            ),
+            "libstub_matches": bool(
+                info and info["libstub"] <= info["libstub_end"]
+            ),
+            "source": "segments",
+        }
 
     libraries = []
     total_symbols = 0
     resolved_symbols = 0
     for record in records:
-        library = record["stub_section"].replace(".sceStub.text.", "")
-        base = (record["nid_pointer"] - nid_base) // 4
-        count = record["count"]
+        library = record["name"]
+        count = record["num_funcs"]
         symbols = []
         for index in range(count):
-            position = base + index
-            if position >= len(nids):
-                symbols.append({"nid": None, "name": None})
-                continue
-            nid = nids[position]
-            name = known_nids.get(nid)
+            # The NID array is located by the record, not by a fixed
+            # section: the game module keeps every library's NIDs in
+            # .rodata.sceNid, but a VSH module can interleave some of
+            # them into .rodata.sceResident instead.
+            nid = addresses.u32(record["nid_pointer"] + index * 4)
+            name = known_nids.get(nid) if nid is not None else None
             symbols.append(
                 {
-                    "nid": f"0x{nid:08X}",
+                    "nid": f"0x{nid:08X}" if nid is not None else None,
                     "name": name,
                     "stub_index": index,
-                    "stub_address": (
-                        groups.get(library, [])[index]["stub_address"]
-                        if index < len(groups.get(library, []))
-                        else None
+                    "stub_address": addresses.u32(
+                        record["stub_pointer"] + index * STUB_SIZE
                     ),
                 }
             )
@@ -363,10 +574,14 @@ def main() -> int:
             {
                 "library": library,
                 "resident_name": record["name"],
-                "flags": f"0x{record['flags']:08X}",
+                "version": f"0x{record['version']:04X}",
+                "flags": f"0x{record['flags']:04X}",
                 "symbol_count": count,
-                "nid_index": base,
-                "stub_section": record["stub_section"],
+                "variable_count": record["num_vars"],
+                "nid_pointer": f"0x{record['nid_pointer']:08X}",
+                "stub_pointer": f"0x{record['stub_pointer']:08X}",
+                "nid_section": addresses.section_name(record["nid_pointer"]),
+                "stub_section": addresses.section_name(record["stub_pointer"]),
                 "symbols": symbols,
             }
         )
@@ -375,6 +590,7 @@ def main() -> int:
         "file": args.elf,
         "module_info": info,
         "module_info_validation": validation,
+        "table_source": source,
         "resident_libraries": [entry["name"] for entry in resident],
         "resident_library_count": len(resident),
         "imported_libraries": libraries,
@@ -399,16 +615,18 @@ def main() -> int:
             f"module info pointers : libent={validation['libent_matches']} "
             f"libstub={validation['libstub_matches']}"
         )
+    print(f"import tables from   : {source}")
     print(f"resident libraries   : {len(resident)}")
     print(f"imported libraries   : {len(libraries)}")
     print(f"imported symbols     : {total_symbols}")
     print(f"symbols resolved     : {resolved_symbols}")
-    print(f"nid table entries    : {len(nids)}")
+    if source == "sections":
+        print(f"nid table entries    : {len(nids)}")
     print()
     for library in libraries:
         print(
             f"{library['library']:<22} {library['symbol_count']:>4} symbols  "
-            f"flags={library['flags']}"
+            f"flags={library['flags']} version={library['version']}"
         )
         for symbol in library["symbols"]:
             name = symbol["name"] or "<unresolved>"

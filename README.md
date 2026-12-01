@@ -22,6 +22,7 @@ Static analysis and native-port workspace for the PSP retail release
 | Document | Contents |
 |---|---|
 | [`analysis/ifrit_engine.md`](analysis/ifrit_engine.md) | The ifrit engine: module layout, relocations, all 216 PSP imports, subsystems, port mapping |
+| [`analysis/psp_modules.md`](analysis/psp_modules.md) | The updater and the PSMF video modules: container formats, import tables, the H.264 decode path |
 | [`analysis/bigfile_format.md`](analysis/bigfile_format.md) | The Jade "BIG" asset container (`IFRIT_BIN_PSP.BF`) |
 | [`analysis/sound_format.md`](analysis/sound_format.md) | The DARE sound package format and ATRAC3 extraction |
 | [`analysis/eboot_decryption.md`](analysis/eboot_decryption.md) | How `~PSP` executables are decrypted |
@@ -33,7 +34,7 @@ Static analysis and native-port workspace for the PSP retail release
 
 ```bash
 # Unpack the UMD (7z, or any ISO extractor) into work/iso
-7z x "Prince of Persia - The Forgotten Sands (Asia) (En) (v1.01).iso" -owork/iso
+tools/extract_iso.sh "Prince of Persia - The Forgotten Sands (Asia) (En) (v1.01).iso" work/iso
 
 # Decrypt and analyse the main module
 tools/decrypt_eboot.sh work/iso/PSP_GAME/SYSDIR/EBOOT.BIN work/derived/ifrit.dec.elf
@@ -41,6 +42,10 @@ python3 tools/psp_module_inventory.py work/derived/ifrit.dec.elf
 python3 tools/psp_imports.py        work/derived/ifrit.dec.elf
 python3 tools/psp_strings.py        work/derived/ifrit.dec.elf
 python3 tools/verify_engine_doc.py  work/derived/ifrit.dec.elf
+
+# The helper modules: the updater and the PSMF video libraries
+tools/decrypt_eboot.sh work/iso/PSP_GAME/USRDIR/psp/module/psmf.prx work/derived/psmf.dec.elf
+python3 tools/verify_modules_doc.py
 
 # Unpack the asset container and the sound packages
 python3 tools/extract_bigfile.py work/iso/PSP_GAME/USRDIR/IFRIT_BIN_PSP.BF \

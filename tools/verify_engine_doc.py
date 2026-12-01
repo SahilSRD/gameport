@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -230,9 +231,14 @@ def main() -> int:
     for library in imports["imported_libraries"]:
         name = library["library"]
         count = library["symbol_count"]
-        pattern = rf"\|\s*`{re.escape(name)}`\s*\|\s*`0x[0-9A-F]{{8}}`\s*\|\s*{count}\s*\|"
+        pattern = (
+            rf"\|\s*`{re.escape(name)}`\s*\|\s*`{library['version']}`\s*"
+            rf"\|\s*`{library['flags']}`\s*\|\s*{count}\s*\|"
+        )
         check(re.search(pattern, doc) is not None,
               f"doc row for {name} states {count} symbols")
+        check(f"`{library['version']}`" in doc,
+              f"doc states the version for {name}")
         check(f"`{library['flags']}`" in doc,
               f"doc states the flags for {name}")
 
@@ -244,6 +250,43 @@ def main() -> int:
         if symbol["name"] and symbol["name"] not in doc
     ]
     check(not missing, f"all 216 symbol names appear in the doc (missing: {missing[:5]})")
+
+    # --- NID hash confirmation -------------------------------------------
+    # The NID is the first four bytes of the SHA-1 of the symbol name, so
+    # the resolution can be confirmed without trusting the NID table.
+    confirmed = 0
+    aliases = []
+    for library in imports["imported_libraries"]:
+        for symbol in library["symbols"]:
+            if not symbol["name"] or not symbol["nid"]:
+                continue
+            nid = int(symbol["nid"], 16)
+            digest = hashlib.sha1(symbol["name"].encode("utf-8")).digest()
+            if struct.unpack_from("<I", digest, 0)[0] == nid:
+                confirmed += 1
+            else:
+                aliases.append((symbol["nid"], symbol["name"]))
+    check(confirmed == 213, "213 of the 216 resolved names are SHA-1 confirmed")
+    check(len(aliases) == 3, "3 resolved names are display aliases")
+    check("213 / 216" in doc, "doc states the SHA-1 confirmation count")
+    for nid, name in aliases:
+        check(f"`{nid}`" in doc, f"doc lists the alias {name} ({nid})")
+        check(name in doc, f"doc lists the alias name {name}")
+
+    # --- the NID table ----------------------------------------------------
+    table_path = os.path.join(REPO_ROOT, "tools/psp_nids.json")
+    with open(table_path, "r", encoding="utf-8") as handle:
+        table = json.load(handle)
+    check(len(table) == 1767, "the NID table holds 1767 entries")
+    check("1,767" in doc, "doc states the NID table size")
+    confirmed = sum(
+        1 for key, name in table.items()
+        if struct.unpack_from(
+            "<I", hashlib.sha1(name.encode("utf-8")).digest(), 0
+        )[0] == int(key, 16)
+    )
+    check(confirmed == 1470, "1470 of the table's entries are SHA-1 confirmed")
+    check("1,470" in doc, "doc states the SHA-1 confirmation count")
 
     # --- REA evidence ----------------------------------------------------
     if os.path.exists(args.evidence):
