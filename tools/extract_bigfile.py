@@ -406,9 +406,7 @@ def print_verify(container: Container, entries: list[Entry]) -> int:
             if int(hexes[-1], 16) != e.flags:
                 bad_flags += 1
     print("flags embedded in filename: %d/%d entries carry an 8-hex token, "
-          "%d mismatch" % (sum(1 for e in entries
-                               if HEX8_RE.findall(e.name)),
-                           len(entries), bad_flags))
+          "%d mismatch" % (with_token, len(entries), bad_flags))
     problems += bad_flags
 
     # TOC offsets must not overlap and must stay inside the file.
@@ -430,6 +428,23 @@ def print_verify(container: Container, entries: list[Entry]) -> int:
     dupes = [n for n, c in Counter(names).items() if c > 1]
     print("duplicate names: %d" % len(dupes))
     problems += len(dupes)
+
+    # -- byte accounting ----------------------------------------------------
+    total = sum(e.size for e in entries)
+    gaps = []
+    prev_end = None
+    for start, end, _ in spans:
+        if prev_end is not None and start > prev_end:
+            gaps.append(start - prev_end)
+        prev_end = end if prev_end is None else max(prev_end, end)
+    print("byte accounting: %d payload bytes + %d size fields + %d gap bytes"
+          % (total, PAYLOAD_SIZE_FIELD * len(entries), sum(gaps)))
+    print("last payload ends at 0x%x (file size 0x%x)"
+          % (spans[-1][1], container.filesize))
+    if spans[-1][1] != container.filesize:
+        print("  note: last payload does not end exactly at EOF")
+        problems += 1
+
     return problems
 
 

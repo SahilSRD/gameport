@@ -35,6 +35,52 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Locate the Android SDK
+        # The runner image ships the SDK, but sdkmanager is not always on PATH
+        # and ANDROID_SDK_ROOT is not always exported. Resolve both explicitly
+        # so the later steps do not depend on the image's shell profile.
+        run: |
+          set -euo pipefail
+          candidates=(
+            "${ANDROID_SDK_ROOT:-}"
+            "${ANDROID_HOME:-}"
+            "$HOME/Android/Sdk"
+            "$RUNNER_WORKSPACE/android-sdk"
+            "/usr/local/lib/android/sdk"
+          )
+          sdk=""
+          for dir in "${candidates[@]}"; do
+            if [ -n "$dir" ] && [ -d "$dir" ]; then
+              sdk="$dir"
+              break
+            fi
+          done
+          if [ -z "$sdk" ]; then
+            echo "could not locate the Android SDK" >&2
+            exit 1
+          fi
+
+          manager=""
+          for path in \
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "$sdk/cmdline-tools"/*/bin/sdkmanager \
+            "$sdk/tools/bin/sdkmanager"; do
+            if [ -x "$path" ]; then
+              manager="$path"
+              break
+            fi
+          done
+          if [ -z "$manager" ]; then
+            echo "could not locate sdkmanager under $sdk" >&2
+            exit 1
+          fi
+
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$manager" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "using SDK $sdk"
+          echo "using sdkmanager $manager"
+
       - name: Cache Android SDK
         uses: actions/cache@v4
         with:
@@ -47,11 +93,11 @@ jobs:
 
       - name: Accept Android SDK licenses
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
 
       - name: Install Android SDK components
         run: |
-          sdkmanager --install \
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0" \
@@ -61,6 +107,9 @@ jobs:
       - name: Build debug APK
         working-directory: app
         run: ./gradlew assembleDebug --no-daemon --stacktrace
+        # ANDROID_HOME / ANDROID_SDK_ROOT are already exported for every
+        # subsequent step by the "Locate the Android SDK" step, which writes
+        # them to $GITHUB_ENV.
 
       - name: Verify APK
         run: |
