@@ -14,9 +14,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  GRADLE_OPTS: -Dorg.gradle.daemon=false
+
 jobs:
   build:
-    name: Build ARM64 debug APK
+    name: Build ARM64 release APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -33,70 +36,46 @@ jobs:
           java-version: '17'
 
       - name: Set up Gradle
+        # Caches the Gradle distribution and the dependency cache.
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Locate the Android SDK
-        # The runner image ships the SDK, but sdkmanager is not always on PATH
-        # and ANDROID_SDK_ROOT is not always exported. Resolve both explicitly
-        # so the later steps do not depend on the image's shell profile.
-        run: |
-          set -euo pipefail
-          candidates=(
-            "${ANDROID_SDK_ROOT:-}"
-            "${ANDROID_HOME:-}"
-            "$HOME/Android/Sdk"
-            "$RUNNER_WORKSPACE/android-sdk"
-            "/usr/local/lib/android/sdk"
-          )
-          sdk=""
-          for dir in "${candidates[@]}"; do
-            if [ -n "$dir" ] && [ -d "$dir" ]; then
-              sdk="$dir"
-              break
-            fi
-          done
-          if [ -z "$sdk" ]; then
-            echo "could not locate the Android SDK" >&2
-            exit 1
-          fi
+      - name: Set up the Android SDK
+        # Installs the command line tools and accepts the SDK licenses.
+        uses: android-actions/setup-android@v3
 
-          manager=""
-          for path in \
-            "$sdk/cmdline-tools/latest/bin/sdkmanager" \
-            "$sdk/cmdline-tools"/*/bin/sdkmanager \
-            "$sdk/tools/bin/sdkmanager"; do
-            if [ -x "$path" ]; then
-              manager="$path"
-              break
-            fi
-          done
-          if [ -z "$manager" ]; then
-            echo "could not locate sdkmanager under $sdk" >&2
-            exit 1
-          fi
-
-          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
-          echo "SDKMANAGER=$manager" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-          echo "using SDK $sdk"
-          echo "using sdkmanager $manager"
-
-      - name: Cache Android SDK
+      - name: Cache the NDK, CMake and Gradle directories
+        # The NDK r26d and CMake 3.22.1 are large downloads; reuse them between
+        # runs. gradle/actions/setup-gradle already caches the Gradle
+        # distribution and the dependency cache.
         uses: actions/cache@v4
         with:
           path: |
+            ${{ env.ANDROID_HOME }}/ndk
+            ${{ env.ANDROID_HOME }}/cmake
             ~/.gradle/caches
             ~/.gradle/wrapper
-            ~/.android
-          key: android-${{ runner.os }}-${{ hashFiles('app/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: android-${{ runner.os }}-
-
-      - name: Accept Android SDK licenses
-        run: |
-          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          key: >-
+            android-${{ runner.os }}-ndk-26.3.11579264-cmake-3.22.1-${{
+            hashFiles('app/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            android-${{ runner.os }}-ndk-26.3.11579264-cmake-3.22.1-
+            android-${{ runner.os }}-
 
       - name: Install Android SDK components
         run: |
+          set -euo pipefail
+          # setup-android puts the command line tools on PATH, but be explicit
+          # so the step does not depend on the shell profile.
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager \
+              2>/dev/null | head -1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "could not locate sdkmanager" >&2
+            exit 1
+          fi
+
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-34" \
@@ -104,29 +83,43 @@ jobs:
             "cmake;3.22.1" \
             "ndk;26.3.11579264"
 
-      - name: Build debug APK
+      - name: Build release APK
         working-directory: app
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
-        # ANDROID_HOME / ANDROID_SDK_ROOT are already exported for every
-        # subsequent step by the "Locate the Android SDK" step, which writes
-        # them to $GITHUB_ENV.
+        run: >-
+          ./gradlew validateSigningDebug assembleRelease --no-daemon
+          --stacktrace
+        # validateSigningDebug proves the debug variant (and therefore the
+        # native toolchain) is wired up; assembleRelease produces the shipped
+        # APK. The release variant has no signingConfig, so the APK is
+        # unsigned. (AGP 8.2.2 has no task literally named "validateDebug";
+        # "validateSigningDebug" is the per-variant task it provides.)
 
       - name: Verify APK
         run: |
-          APK=app/build/outputs/apk/debug/gameport-debug.apk
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/gameport-release-unsigned.apk
           test -f "$APK"
           ls -la "$APK"
+
           # The APK must contain exactly one ABI: arm64-v8a.
           unzip -l "$APK" | grep 'lib/arm64-v8a/libgameport.so'
-          if unzip -l "$APK" | grep -qE 'lib/(armeabi|armeabi-v7a|x86|x86_64)/'; then
+          if unzip -l "$APK" \
+            | grep -qE 'lib/(armeabi|armeabi-v7a|x86|x86_64)/'; then
             echo "unexpected non-arm64 ABI in APK" >&2
             exit 1
           fi
 
-      - name: Upload debug APK
+          # minSdk 21 / targetSdk 34 must be visible in the manifest.
+          BADGING="$RUNNER_TEMP/badging.txt"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$APK" \
+            > "$BADGING"
+          grep -q "sdkVersion:'21'" "$BADGING"
+          grep -q "targetSdkVersion:'34'" "$BADGING"
+
+      - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
-          name: gameport-debug-arm64
-          path: app/build/outputs/apk/debug/gameport-debug.apk
+          name: gameport-release-arm64
+          path: app/build/outputs/apk/release/gameport-release-unsigned.apk
           if-no-files-found: error
           retention-days: 14
