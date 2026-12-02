@@ -1609,6 +1609,21 @@ void GeListRunner::draw(u32 primitive, u32 count) {
                         index, vertex.x, vertex.y, vertex.z, vertex.r, vertex.g,
                         vertex.b, vertex.a, vertex.u, vertex.v);
         }
+        // The matrices the draw used, so that a vertex that lands in the
+        // wrong place can be traced back to the transform that moved it.
+        std::printf("ge:   world");
+        for (int index = 0; index < 12; ++index) {
+            std::printf(" %.3f", owner_.worldMatrix_[index]);
+        }
+        std::printf("\nge:   view ");
+        for (int index = 0; index < 12; ++index) {
+            std::printf(" %.3f", owner_.viewMatrix_[index]);
+        }
+        std::printf("\nge:   proj ");
+        for (int index = 0; index < 16; ++index) {
+            std::printf(" %.3f", owner_.projectionMatrix_[index]);
+        }
+        std::printf("\n");
     }
 
     if (owner_.clearModeOn() && !vertices.empty()) {
@@ -1905,6 +1920,13 @@ void GeListRunner::run(u32 startPc, u32 stopPc, std::vector<u32> *stack,
                 owner_.viewMatrix_[index + count] = value;
                 pc_ += 4;
                 ++count;
+            }
+            if (trace_) {
+                std::printf("ge: view set");
+                for (int i = 0; i < 12; ++i) {
+                    std::printf(" %.3f", owner_.viewMatrix_[i]);
+                }
+                std::printf("\n");
             }
             break;
         }

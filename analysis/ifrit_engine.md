@@ -599,7 +599,135 @@ call targets correctly.
 
 ---
 
-## 8. Port mapping
+## 8. The geometry engine's display lists
+
+The engine does not send its scene to the GE one command at a time. It
+builds display lists in memory and hands them to `sceGeListEnQueue`, so
+the whole frame is a fixed byte string that can be read out of a memory
+dump and decoded word by word. Every word is one command:
+`cmd = word >> 24`, `data = word & 0xFFFFFF`. Matrix data is not a
+separate payload; it is a run of the matching `*MATRIXDATA` commands.
+
+### 8.1 Which lists run, and in what order
+
+`GAMEPORT_GE_TRACE` records the calls in the order the guest makes them:
+
+| # | Call | What it is |
+|---|---|---|
+| 1 | `sceGeListEnQueue(0x08C67F00, 0, -1, 0)` | the state list, once at start-up |
+| 2 | `sceGeListEnQueue(0x40010A00, 0x40010A00, 0, …)` | a list in the scratch pad |
+| 3 | `sceGeListUpdateStallAddr(0x35000000, 0x40010D98)` | releases the scratch list |
+| 4 | `sceGeListEnQueue(0x44198000, …)` / `(0x441B8000, …)` | the per-frame lists, alternating |
+
+The state list sets the registers the engine never changes again: it
+zeroes commands `0x01`–`0x28` (which includes `ALPHABLENDENABLE`,
+`ALPHATESTENABLE` and `ZTESTENABLE`), sets the scissor to the full
+480×272 screen through `REGION1`/`REGION2`, and loads eight identity bone
+matrices. It does **not** set the world matrix, so the world matrix is
+whatever the per-frame list leaves behind.
+
+### 8.2 The stall protocol
+
+A list is enqueued before it is filled in. The engine runs it up to the
+stall address it was given and then waits; `sceGeListUpdateStallAddr`
+moves the address on and the engine continues. The port therefore keeps
+a queue of lists, each with its own program counter and stall address,
+instead of running a list to its end at enqueue time.
+
+### 8.3 The per-frame list
+
+`0x041983C0` is representative (the other buffer is byte-identical apart
+from the clear vertices' address):
+
+```
+D3000101  CLEARMODE 0x0101      clear colour only, keep alpha
+1280011C  VERTEXTYPE 0x00011C   through mode, 16-bit position, no texture
+10040000  BASE 0x040000         video RAM
+011980F0  VADDR 0x001980F0      the 60 clear vertices
+0406003C  PRIM  0x06003C        60 rectangles
+D3000000  CLEARMODE 0            leave clear mode
+3E000000  PROJNUM 0
+3F… ×16   PROJDATA              the projection matrix
+5C/5D     AMBIENTCOLOR/ALPHA
+4A/4B/48/49  TEXOFFSET/TEXSCALE
+23000000  ZTESTENABLE 0
+55/58/56/57  MATERIALAMBIENT/ALPHA/DIFFUSE/SPECULAR
+3C000000  VIEWNUM 0
+3D… ×12   VIEWDATA              the view matrix
+C6/C7     TEXFILTER/TEXWRAP
+10080000  BASE 0x080000         user RAM
+0AC693F0  CALL 0x08C693F0       a sub-list that sets up the texture
+C5/B0/B1/C4  CLUTFORMAT/CLUTADDR/CLUTADDRUPPER/LOADCLUT
+DBFF0001  ALPHATEST 0xFF0001
+12000182  VERTEXTYPE 0x000182   16-bit texcoord, float32 position
+10000000  BASE 0                scratch pad
+01001E68  VADDR 0x001E68        the scene strip
+04040040  PRIM  0x040040        a 64-vertex triangle strip
+0F000000  FINISH
+0C000000  END
+```
+
+The sub-list at `0x08C693F0` is seven commands long and only sets up the
+texture: `TEXADDR0 0xC68BF0`, `TEXBUFWIDTH0 0x080040`,
+`TEXSIZE0 0x000606`, `TEXFLUSH`, `TEXMODE 1`, `TEXFORMAT 4` (CLUT4),
+`RET`.
+
+### 8.4 Matrices
+
+The world, view and texture matrices are **four columns of three
+numbers**: the first three columns are the rotation, the fourth is the
+translation, and the fourth row is implicitly `(0, 0, 0, 1)`. The
+projection matrix is four columns of **four** numbers. The engine emits
+an orthographic projection and leaves the whole fourth row at zero, so
+the coordinates that come out of it are already normalised and there is
+no perspective divide. The port treats a zero `w` as `w = 1`.
+
+The emitter is `0x08B0F5FC`–`0x08B0F740`. It maps a matrix index through
+`a0 = 2 * (t0 ^ (2 if t0 is even else 0))` to the command pairs
+`0x3A/0x3B` world, `0x3C/0x3D` view, `0x3E/0x3F` projection and
+`0x40/0x41` texture. The projection sends 16 consecutive source floats;
+the other three send 12, taking source floats
+`0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14` (every fourth is dropped).
+
+### 8.5 The scene strip
+
+The strip's vertices live in the scratch pad at `0x00001E68`, and the
+vertex type `0x000182` decodes to 16-bit texture coordinates followed by
+a float32 position, 16 bytes per vertex. The four vertices that the game
+actually writes are
+
+| vertex | position | uv |
+|---|---|---|
+| 0 | `(-0.26, 0.26, -0.01)` | `(0, 0)` |
+| 1 | `(-0.26, -0.26, -0.01)` | `(0, 0.5)` |
+| 2 | `(0.26, 0.26, -0.01)` | `(0.5, 0)` |
+| 3 | `(0.26, -0.26, -0.01)` | `(0.5, 0.5)` |
+
+a 0.52 × 0.52 quad in the z = -0.01 plane. The list asks for **64**
+vertices, so the other 60 are read from whatever the scratch pad holds
+at the time; that region is reused as a text buffer, so the vertices are
+garbage. `GAMEPORT_WATCH` over `0x1E68`–`0x2268` shows the game writing
+only those four vertices, once, at start-up; the remaining writes in
+that range come from a string formatter.
+
+With the projection above, `x = 0.4167 * ndc + 0.8375` and
+`y = 0.7353 * ndc - 0.7132`, and the viewport maps that to
+`screen_x = 240 * x + 240`, `screen_y = -136 * y + 136`, which puts the
+quad at (415, 207)–(467, 259) on the 480×272 screen.
+
+### 8.6 What the first frame looks like
+
+The frame is the clear rectangles (opaque black) followed by the strip.
+The strip's colour is the material ambient colour modulated by the
+texture, and the texture's CLUT at `0x041E4000` starts at
+`0x00001A22` (alpha 0) and `0x0D001F2A` (alpha 0x0D), so most of it is
+transparent under the frame's blend mode (`src = SRCALPHA`,
+`dst = INVSRCALPHA`, `ADD`). The visible result is a single textured quad
+in the bottom right corner of an otherwise black screen.
+
+---
+
+## 9. Port mapping
 
 | PSP subsystem | PSP implementation | Android implementation |
 |---|---|---|
@@ -608,7 +736,7 @@ call targets correctly.
 | Audio decode | ATRAC3+ via `sceAtrac3plus` | Decode with ffmpeg to PCM/Opus (`tools/extract_sound.py`) and play through `AudioTrack` / ExoPlayer |
 | Audio mixing | `sceSasCore` voice model (27 symbols) | A software mixer reproducing the SAS ADSR/pitch/noise model |
 | Video | PSMF via `scePsmfPlayer` + `psmf.prx` | Decode the PMF frames with a software H.264/MPEG decoder; the PSP's PSMF path is outside REA's verified lane |
-| Graphics | `sceGe_user` fixed-function pipeline | OpenGL ES 3.0 via EGL (`app/src/main/cpp/core/`) |
+| Graphics | `sceGe_user` fixed-function pipeline | A software geometry engine (`app/src/main/cpp/psp/ge.cpp`) that rasterises the display lists into the emulated video RAM; the app uploads that framebuffer as a texture |
 | Input | `sceCtrl` dual-analog | Android `Input`/`MotionEvent` with gamepad support |
 | Threads | `ThreadManForUser` (37 symbols) | `pthread` / `std::thread` + semaphores, event flags, callbacks |
 | Memory | `SysMemUserForUser` partition memory | `malloc` / Android heap |
@@ -620,7 +748,7 @@ call targets correctly.
 
 ---
 
-## 9. How to reproduce
+## 10. How to reproduce
 
 ```bash
 # 1. Extract the ISO
@@ -646,7 +774,7 @@ tools/rea_x64.sh decompile work/derived/ifrit.et_exec.elf --procedure ".text:0x1
 
 ---
 
-## 10. Limitations
+## 11. Limitations
 
 - This is a **static** analysis of a relocatable module. The relocation
   destinations are not applied, so cross-references into imported PSP
