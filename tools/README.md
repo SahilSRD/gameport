@@ -17,6 +17,7 @@ Everything here runs on a normal Linux host against files under `work/`
 | `verify_engine_doc.py` | Re-derives every number in `analysis/ifrit_engine.md` and checks the document still matches the data. |
 | `verify_modules_doc.py` | The same for `analysis/psp_modules.md`, covering the updater and the PSMF modules. |
 | `extract_bigfile.py` | Extracts the Jade "BIG" asset container (`IFRIT_BIN_PSP.BF`). |
+| `verify_resource_map.py` | Re-derives every number in `analysis/resource_map.md` and checks the document still matches the data. |
 | `extract_sound.py` | Extracts the DARE sound packages into WAV files. |
 | `rea_x64.sh` | Runs REA under `qemu-x86_64` so the Ghidra backend works on a non-x86-64 host. |
 | `patch_rea_probe_timeout.sh` | Raises REA's Java-probe deadline (needed for the Allegrex lane). |
@@ -153,3 +154,40 @@ The game assets themselves — the ISO, the decrypted EBOOT, the BIG file, the
 sound packages — are Ubisoft's copyrighted property. They are never committed
 (see `app/.gitignore`); only the *format* descriptions and the tools that
 read them live here.
+
+---
+
+## Resource map of the BIG container
+
+`analysis/resource_map.md` catalogues what lives inside the Jade "BIG"
+asset container (`work/iso/PSP_GAME/USRDIR/IFRIT_BIN_PSP.BF`): the
+extension census, the reconstructed directory tree with per-folder entry
+counts, the 40 largest entries, a per-category description of the meshes,
+textures, audio, video, scripts, materials, localisation and engine data,
+and the notable findings (nothing is compressed, one entry is empty, and
+where the `99 c0 ff ee` ifrit record stream appears).
+
+```bash
+python3 tools/verify_resource_map.py
+python3 tools/verify_resource_map.py /path/to/IFRIT_BIN_PSP.BF
+```
+
+`tools/verify_resource_map.py` imports `tools/extract_bigfile.py`, re-reads
+the container, rebuilds every figure the document quotes and then parses
+`analysis/resource_map.md` itself, so the map cannot drift away from the
+data. It prints one line per check and exits non-zero if any of them
+fails:
+
+```
+ok   entries: 1011
+ok   distinct extensions: 3
+...
+307/307 checks passed
+ALL CHECKS PASS
+```
+
+The container itself stores no paths: all 1011 entry names are flat file
+names, and the engine's own `ROOT/…` folder names only survive inside
+`WOLInfo.bin` and in the directory-tree stub at file offset `0x840040`.
+See `analysis/bigfile_format.md` for the byte-level layout and
+`analysis/ifrit_engine.md` for the engine that reads the container.

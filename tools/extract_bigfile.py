@@ -86,7 +86,10 @@ GUID_RECORD_NAME_MAX = 64
 PAYLOAD_SIZE_FIELD = 4  # u32 size sits immediately before the payload bytes
 
 # The 0x99C0FFEE magic used by the ifrit resource streams inside payloads.
+# The number is stored in the big endian order, so the four bytes in the
+# file are 99 c0 ff ee.
 IFRIT_MAGIC = 0x99C0FFEE
+IFRIT_MAGIC_BYTES = b"\x99\xc0\xff\xee"
 
 HEX8_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{8}(?![0-9a-fA-F])")
 
@@ -326,8 +329,12 @@ class Container:
     def scan_ifrit(self, entry: Entry) -> None:
         """Locate the ifrit record stream inside a payload (informational)."""
         payload = self.payload(entry)
-        first = payload.find(struct.pack("<I", IFRIT_MAGIC))
-        entry.ifrit_count = payload.count(struct.pack("<I", IFRIT_MAGIC))
+        # The ifrit records inside a payload start with the four bytes
+        # 99 c0 ff ee.  The number is written out in the big endian
+        # order, so it is searched for in that order too.
+        marker = IFRIT_MAGIC_BYTES
+        first = payload.find(marker)
+        entry.ifrit_count = payload.count(marker)
         if first >= 0 and first + 8 <= len(payload):
             entry.ifrit_flags = u32(payload, first + 4)
 
