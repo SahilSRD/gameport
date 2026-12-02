@@ -110,7 +110,7 @@ VectorSize vectorSizeOf(u32 instruction) {
 }
 
 // The size of the matrix an instruction operates on.
-MatrixSize matrixSizeOf(u32 instruction) {
+[[maybe_unused]] MatrixSize matrixSizeOf(u32 instruction) {
     const u32 low = (instruction >> 7) & 1;
     const u32 high = (instruction >> 14) & 2;
     return static_cast<MatrixSize>(low + high + 1);

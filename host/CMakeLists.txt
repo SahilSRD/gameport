@@ -17,6 +17,7 @@ set(PSP_SOURCES
     ../app/src/main/cpp/psp/nid.cpp
     ../app/src/main/cpp/psp/cpu.cpp
     ../app/src/main/cpp/psp/vfpu.cpp
+    ../app/src/main/cpp/psp/ge.cpp
     ../app/src/main/cpp/psp/hle.cpp
     ../app/src/main/cpp/psp/api_kernel.cpp
     ../app/src/main/cpp/psp/api_io.cpp
@@ -41,3 +42,15 @@ add_executable(psp_cpu_test
 
 target_include_directories(psp_cpu_test PRIVATE ../app/src/main/cpp)
 target_compile_options(psp_cpu_test PRIVATE -Wall -Wextra)
+
+# The game test drives the same runtime the app uses, so the guest is
+# known to work before it is put into an APK.
+add_executable(psp_game_test
+    psp_game_test.cpp
+    host_platform.cpp
+    ../app/src/main/cpp/core/game_runtime.cpp
+    ${PSP_SOURCES}
+)
+
+target_include_directories(psp_game_test PRIVATE ../app/src/main/cpp .)
+target_compile_options(psp_game_test PRIVATE -Wall -Wextra)

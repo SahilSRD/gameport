@@ -5,10 +5,17 @@
 
 #pragma once
 
-#include "core/renderer.h"
+#include <android/asset_manager.h>
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
+
+#include "core/asset_loader.h"
+#include "core/game_runtime.h"
+#include "core/renderer.h"
 
 namespace gameport {
 
@@ -19,8 +26,15 @@ public:
         return engine;
     }
 
-    /** Creates the renderer and queries the EGL implementation. Returns false on failure. */
-    bool initialize();
+    /**
+     * Creates the renderer, the file system and the guest, and queries the EGL
+     * implementation. Returns false on failure.
+     *
+     * @param manager the asset manager of the app, which holds the game files.
+     * @param writableRoot the app's own directory, where the files the game
+     *        writes are kept.
+     */
+    bool initialize(AAssetManager *manager, const std::string &writableRoot);
 
     /** Releases GL resources owned by the engine. */
     void shutdown();
@@ -44,6 +58,10 @@ private:
     Engine() = default;
 
     core::Renderer renderer_;
+    // The file system is created in initialize(), because the asset
+    // manager is only available then.
+    std::unique_ptr<core::AssetLoader> assets_;
+    core::GameRuntime runtime_;
     std::mutex inputMutex_;
 
     bool initialized_ = false;
@@ -52,6 +70,11 @@ private:
     int lastTouchAction_ = 0;
     float lastTouchX_ = 0.0f;
     float lastTouchY_ = 0.0f;
+
+    // The number of guest instructions that are run per frame. It is
+    // adjusted so that the guest uses about half of the frame's time and
+    // the screen keeps up.
+    uint64_t guestBudget_ = 250000;
 };
 
 /** Process-wide engine instance. */

@@ -195,6 +195,9 @@ void Cpu::unhandled(u32 instruction, u32 address, const char *what) {
 u64 Cpu::run(u64 maxInstructions) {
     u64 executed = 0;
     while (executed < maxInstructions && !halted_ && !stopRequested_) {
+        if (pcSampling_ && (executed & 63) == 0) {
+            ++pcSamples_[pc_];
+        }
         step();
         ++executed;
     }

@@ -33,6 +33,24 @@ constexpr const char *kFragmentShader =
     "    gl_FragColor = vColor;\n"
     "}\n";
 
+// The shader that shows the picture the game drew.
+constexpr const char *kGuestVertexShader =
+    "attribute vec2 aPosition;\n"
+    "attribute vec2 aTexCoord;\n"
+    "varying vec2 vTexCoord;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(aPosition, 0.0, 1.0);\n"
+    "    vTexCoord = aTexCoord;\n"
+    "}\n";
+
+constexpr const char *kGuestFragmentShader =
+    "precision mediump float;\n"
+    "varying vec2 vTexCoord;\n"
+    "uniform sampler2D uTexture;\n"
+    "void main() {\n"
+    "    gl_FragColor = texture2D(uTexture, vTexCoord);\n"
+    "}\n";
+
 // Full-screen quad in clip space, drawn as two triangles (6 vertices).
 constexpr GLfloat kQuadPositions[] = {
     -1.0f, -1.0f,
@@ -74,6 +92,27 @@ constexpr GLsizei kTriangleVertexCount = 3;
 constexpr GLint kTrianglePositionOffset = static_cast<GLint>(sizeof(kQuadPositions));
 constexpr GLint kTriangleColorOffset = static_cast<GLint>(sizeof(kQuadColors));
 
+// The corners of the guest's picture, with the texture coordinates that
+// go with them. The picture is turned the right way up: the PSP's first
+// row is the top one.
+constexpr GLfloat kGuestPositions[] = {
+    -1.0f, -1.0f,
+     1.0f, -1.0f,
+    -1.0f,  1.0f,
+    -1.0f,  1.0f,
+     1.0f, -1.0f,
+     1.0f,  1.0f,
+};
+
+constexpr GLfloat kGuestTexCoords[] = {
+    0.0f, 1.0f,
+    1.0f, 1.0f,
+    0.0f, 0.0f,
+    0.0f, 0.0f,
+    1.0f, 1.0f,
+    1.0f, 0.0f,
+};
+
 GLuint compileShader(GLenum type, const char *source) {
     GLuint shader = glCreateShader(type);
     if (shader == 0) {
@@ -114,6 +153,10 @@ bool Renderer::initialize() {
         shutdown();
         return false;
     }
+    if (!createGuestTexture()) {
+        shutdown();
+        return false;
+    }
 
     glDisable(GL_DEPTH_TEST);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -123,6 +166,18 @@ bool Renderer::initialize() {
 }
 
 void Renderer::shutdown() {
+    if (guestPositionBuffer_ != 0) {
+        glDeleteBuffers(1, &guestPositionBuffer_);
+        guestPositionBuffer_ = 0;
+    }
+    if (guestTextureBuffer_ != 0) {
+        glDeleteBuffers(1, &guestTextureBuffer_);
+        guestTextureBuffer_ = 0;
+    }
+    if (guestTexture_ != 0) {
+        glDeleteTextures(1, &guestTexture_);
+        guestTexture_ = 0;
+    }
     if (colorBuffer_ != 0) {
         glDeleteBuffers(1, &colorBuffer_);
         colorBuffer_ = 0;
@@ -135,10 +190,16 @@ void Renderer::shutdown() {
         glDeleteProgram(program_);
         program_ = 0;
     }
+    if (placeholderProgram_ != 0) {
+        glDeleteProgram(placeholderProgram_);
+        placeholderProgram_ = 0;
+    }
     positionLoc_ = -1;
     colorLoc_ = -1;
     rotationLoc_ = -1;
     scaleLoc_ = -1;
+    guestPositionLoc_ = -1;
+    guestTextureLoc_ = -1;
 }
 
 void Renderer::resize(int width, int height) {
@@ -149,6 +210,30 @@ void Renderer::resize(int width, int height) {
     }
 }
 
+void Renderer::setGuestFramebuffer(const std::vector<uint8_t> &pixels, uint32_t width,
+                                   uint32_t height) {
+    if (width == 0 || height == 0 || guestTexture_ == 0) {
+        return;
+    }
+    const size_t expected = static_cast<size_t>(width) * height * 4;
+    if (pixels.size() < expected) {
+        return;
+    }
+    guestPixels_ = pixels;
+    guestWidth_ = width;
+    guestHeight_ = height;
+
+    glBindTexture(GL_TEXTURE_2D, guestTexture_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(width),
+                 static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 guestPixels_.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
 void Renderer::render(float timeSeconds) {
     if (program_ == 0) {
         return;
@@ -157,7 +242,41 @@ void Renderer::render(float timeSeconds) {
     timeSeconds_ += timeSeconds;
 
     glClear(GL_COLOR_BUFFER_BIT);
+    if (hasGuestFramebuffer()) {
+        renderGuest();
+    } else {
+        renderPlaceholder(timeSeconds);
+    }
+}
+
+void Renderer::renderGuest() {
     glUseProgram(program_);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, guestTexture_);
+    glUniform1i(glGetUniformLocation(program_, "uTexture"), 0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, guestPositionBuffer_);
+    glEnableVertexAttribArray(static_cast<GLuint>(guestPositionLoc_));
+    glVertexAttribPointer(static_cast<GLuint>(guestPositionLoc_), 2, GL_FLOAT, GL_FALSE, 0,
+                           nullptr);
+
+    glBindBuffer(GL_ARRAY_BUFFER, guestTextureBuffer_);
+    glEnableVertexAttribArray(static_cast<GLuint>(guestTextureLoc_));
+    glVertexAttribPointer(static_cast<GLuint>(guestTextureLoc_), 2, GL_FLOAT, GL_FALSE, 0,
+                           nullptr);
+
+    glDrawArrays(GL_TRIANGLES, 0, kQuadVertexCount);
+
+    glDisableVertexAttribArray(static_cast<GLuint>(guestPositionLoc_));
+    glDisableVertexAttribArray(static_cast<GLuint>(guestTextureLoc_));
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void Renderer::renderPlaceholder(float timeSeconds) {
+    (void)timeSeconds;
+    glUseProgram(placeholderProgram_);
 
     // 1. Background gradient: full-screen quad, static vertices.
     glUniform1f(rotationLoc_, 0.0f);
@@ -201,11 +320,11 @@ void Renderer::bindAttributes(GLuint positionBuffer, GLuint colorBuffer, GLint p
 }
 
 bool Renderer::createProgram() {
-    const GLuint vertexShader = compileShader(GL_VERTEX_SHADER, kVertexShader);
+    const GLuint vertexShader = compileShader(GL_VERTEX_SHADER, kGuestVertexShader);
     if (vertexShader == 0) {
         return false;
     }
-    const GLuint fragmentShader = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
+    const GLuint fragmentShader = compileShader(GL_FRAGMENT_SHADER, kGuestFragmentShader);
     if (fragmentShader == 0) {
         glDeleteShader(vertexShader);
         return false;
@@ -236,10 +355,42 @@ bool Renderer::createProgram() {
         return false;
     }
 
-    positionLoc_ = glGetAttribLocation(program_, "aPosition");
-    colorLoc_ = glGetAttribLocation(program_, "aColor");
-    rotationLoc_ = glGetUniformLocation(program_, "uRotation");
-    scaleLoc_ = glGetUniformLocation(program_, "uScale");
+    guestPositionLoc_ = glGetAttribLocation(program_, "aPosition");
+    guestTextureLoc_ = glGetAttribLocation(program_, "aTexCoord");
+
+    // The placeholder is drawn with a second program, so that the guest's
+    // picture can have its own texture unit.
+    const GLuint placeholderVertex = compileShader(GL_VERTEX_SHADER, kVertexShader);
+    const GLuint placeholderFragment = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
+    if (placeholderVertex == 0 || placeholderFragment == 0) {
+        if (placeholderVertex != 0) {
+            glDeleteShader(placeholderVertex);
+        }
+        if (placeholderFragment != 0) {
+            glDeleteShader(placeholderFragment);
+        }
+        return false;
+    }
+    const GLuint placeholder = glCreateProgram();
+    glAttachShader(placeholder, placeholderVertex);
+    glAttachShader(placeholder, placeholderFragment);
+    glLinkProgram(placeholder);
+    glDeleteShader(placeholderVertex);
+    glDeleteShader(placeholderFragment);
+    GLint placeholderStatus = GL_FALSE;
+    glGetProgramiv(placeholder, GL_LINK_STATUS, &placeholderStatus);
+    if (placeholderStatus != GL_TRUE) {
+        GLchar log[512] = {0};
+        glGetProgramInfoLog(placeholder, sizeof(log) - 1, nullptr, log);
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "placeholder link failed: %s", log);
+        glDeleteProgram(placeholder);
+        return false;
+    }
+    positionLoc_ = glGetAttribLocation(placeholder, "aPosition");
+    colorLoc_ = glGetAttribLocation(placeholder, "aColor");
+    rotationLoc_ = glGetUniformLocation(placeholder, "uRotation");
+    scaleLoc_ = glGetUniformLocation(placeholder, "uScale");
+    placeholderProgram_ = placeholder;
     return true;
 }
 
@@ -265,6 +416,35 @@ bool Renderer::createBuffers() {
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(kQuadColors), kQuadColors);
     glBufferSubData(GL_ARRAY_BUFFER, sizeof(kQuadColors), sizeof(kTriangleColors), kTriangleColors);
 
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return true;
+}
+
+bool Renderer::createGuestTexture() {
+    glGenTextures(1, &guestTexture_);
+    if (guestTexture_ == 0) {
+        return false;
+    }
+    glBindTexture(GL_TEXTURE_2D, guestTexture_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // A one by one picture, so that the texture is complete before the
+    // game has drawn anything.
+    const uint32_t empty[4] = {0, 0, 0, 0xFF};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, empty);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glGenBuffers(1, &guestPositionBuffer_);
+    glGenBuffers(1, &guestTextureBuffer_);
+    if (guestPositionBuffer_ == 0 || guestTextureBuffer_ == 0) {
+        return false;
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, guestPositionBuffer_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(kGuestPositions), kGuestPositions, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, guestTextureBuffer_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(kGuestTexCoords), kGuestTexCoords, GL_STATIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     return true;
 }

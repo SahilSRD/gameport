@@ -19,7 +19,8 @@ import javax.microedition.khronos.opengles.GL10;
  *
  * <p>JNI entry points (implemented in {@code src/main/cpp/jni_bridge.cpp}):
  * <ul>
- *   <li>{@code nativeInit()} &ndash; create the native engine and its renderer</li>
+ *   <li>{@code nativeInit(AssetManager, String)} &ndash; create the native engine, hand it the
+ *       game's files and start the guest</li>
  *   <li>{@code nativeResize(int, int)} &ndash; propagate the new surface size</li>
  *   <li>{@code nativeRender(float)} &ndash; render one frame</li>
  *   <li>{@code nativeTouch(int, float, float)} &ndash; forward a touch event</li>
@@ -60,7 +61,9 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
-        nativeReady = nativeInit();
+        // The game files live in the app's assets; the files the game writes
+        // go into the app's own directory.
+        nativeReady = nativeInit(getAssets(), getFilesDir().getAbsolutePath());
         lastFrameNanos = 0L;
         Log.i(TAG, "EGL surface created (native initialised = " + nativeReady + ")");
     }
@@ -120,7 +123,8 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
 
     // ------------------------------------------------------------------ JNI
 
-    private native boolean nativeInit();
+    private native boolean nativeInit(android.content.res.AssetManager assetManager,
+                                      String writableDir);
 
     private native void nativeResize(int width, int height);
 

@@ -277,7 +277,7 @@ void apiRtcGetTick(Cpu &cpu, HleContext &context) {
 // drive always holds a readable disc.
 constexpr u32 kUmdNotPresent = 0x01;
 constexpr u32 kUmdPresent = 0x02;
-constexpr u32 kUmdNotReady = 0x08;
+[[maybe_unused]] constexpr u32 kUmdNotReady = 0x08;
 constexpr u32 kUmdReady = 0x10;
 constexpr u32 kUmdReadable = 0x20;
 

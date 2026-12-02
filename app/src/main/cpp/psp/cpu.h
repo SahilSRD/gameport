@@ -28,6 +28,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "psp/memory.h"
@@ -287,6 +288,12 @@ class Cpu {
         return valueWatchHits_;
     }
 
+    // Counts how often the core was at each program counter, with one
+    // sample every sixty-four instructions. The host test uses it to show
+    // where the guest spends its time.
+    void setPcSampling(bool enabled) { pcSampling_ = enabled; }
+    const std::unordered_map<u32, u64> &pcSamples() const { return pcSamples_; }
+
   private:
     u32 fetch(u32 address);
     void execute(u32 instruction, u32 address, bool inDelaySlot);
@@ -379,6 +386,11 @@ class Cpu {
     // a value came from.
     u32 currentAddress_ = 0;
     u32 currentInstruction_ = 0;
+
+    // Whether the core counts the program counters it visits, and the
+    // counts themselves.
+    bool pcSampling_ = false;
+    std::unordered_map<u32, u64> pcSamples_;
 
     TraceCallback trace_;
 };

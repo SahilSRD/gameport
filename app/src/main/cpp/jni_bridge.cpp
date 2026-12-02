@@ -14,9 +14,10 @@
 
 #include <jni.h>
 
-#include "native_main.h"
-
+#include <android/asset_manager_jni.h>
 #include <android/log.h>
+
+#include "native_main.h"
 
 namespace {
 constexpr const char *kLogTag = "gameport-jni";
@@ -24,10 +25,28 @@ constexpr const char *kLogTag = "gameport-jni";
 
 extern "C" {
 
-JNIEXPORT jboolean JNICALL Java_com_gameport_MainActivity_nativeInit(JNIEnv *env,
-                                                                      jobject /* thiz */) {
-    (void)env;
-    const bool ok = gameport::engine().initialize();
+JNIEXPORT jboolean JNICALL Java_com_gameport_MainActivity_nativeInit(
+    JNIEnv *env, jobject /* thiz */, jobject assetManager, jstring writableDir) {
+    if (assetManager == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "nativeInit: no asset manager");
+        return JNI_FALSE;
+    }
+    AAssetManager *manager = AAssetManager_fromJava(env, assetManager);
+    if (manager == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "nativeInit: bad asset manager");
+        return JNI_FALSE;
+    }
+
+    std::string writableRoot;
+    if (writableDir != nullptr) {
+        const char *text = env->GetStringUTFChars(writableDir, nullptr);
+        if (text != nullptr) {
+            writableRoot = text;
+            env->ReleaseStringUTFChars(writableDir, text);
+        }
+    }
+
+    const bool ok = gameport::engine().initialize(manager, writableRoot);
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "nativeInit -> %s", ok ? "true" : "false");
     return ok ? JNI_TRUE : JNI_FALSE;
 }

@@ -141,7 +141,7 @@ bool HleModule::call(u32 index, Cpu &cpu) {
         // The game calls some APIs thousands of times a second, so only
         // the first few calls of each symbol are written to the log.
         u64 &count = context_.traceCounts[names_[index]];
-        if (count < 4) {
+        if (count < context_.traceCallLimit) {
             ++count;
             std::string line = "guest: " + names_[index];
             // The arguments live in the registers, in the PSP's own order.
@@ -155,10 +155,15 @@ bool HleModule::call(u32 index, Cpu &cpu) {
                               cpu.reg(kArgumentRegisters[argument]));
                 line += buffer;
             }
+            char buffer[32];
+            std::snprintf(buffer, sizeof(buffer), "  (pc 0x%08X)", cpu.pc());
+            line += buffer;
             context_.platform->log(line);
         }
     }
+    context_.currentApi = names_[index].c_str();
     function(cpu, context_);
+    context_.currentApi = nullptr;
     return true;
 }
 
@@ -244,6 +249,7 @@ bool HleContext::scheduleNext(bool preempt) {
     if (cpu == nullptr) {
         return false;
     }
+    ++scheduleCount;
     if (!preempt && currentThread != nullptr &&
         currentThread->state == HleThread::kRunnable) {
         // The thread did not actually block.

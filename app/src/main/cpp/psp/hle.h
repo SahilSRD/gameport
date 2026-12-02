@@ -19,12 +19,14 @@
 #ifndef GAMEPORT_PSP_HLE_H
 #define GAMEPORT_PSP_HLE_H
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "psp/cpu.h"
+#include "psp/ge.h"
 #include "psp/module.h"
 #include "psp/types.h"
 
@@ -266,6 +268,22 @@ struct HleFpl {
     std::vector<bool> used;
 };
 
+// The sound channel the game pushes its samples into.
+//
+// The PSP's sound core plays the samples at a fixed rate and holds two
+// buffers. The call that hands a buffer over waits until the hardware has
+// room for another one, which is what keeps the game's sound thread from
+// spinning.
+struct HleAudioChannel {
+    bool reserved = false;
+    // The length of one buffer, in stereo frames.
+    u32 sampleCount = 0;
+    // The rate the hardware plays the samples at.
+    u32 sampleRate = 44100;
+    // The times at which the buffers that are still playing will be done.
+    std::deque<u64> playing;
+};
+
 // The state the HLE implementations share.
 struct HleContext {
     HleContext() = default;
@@ -274,9 +292,16 @@ struct HleContext {
     HlePlatform *platform = nullptr;
     Cpu *cpu = nullptr;
 
+    // The geometry engine. It is owned by the host and shared with the
+    // display and graphics calls.
+    GeContext *ge = nullptr;
+
     // Writes every PSP API call to the log. The host test turns this on;
     // the Android build leaves it off.
     bool traceCalls = false;
+
+    // How many calls of each symbol are written to the log.
+    u64 traceCallLimit = 4;
 
     // The state of the interrupt flag, saved by sceKernelCpuSuspendIntr.
     u32 savedInterruptState = 0;
@@ -298,6 +323,17 @@ struct HleContext {
     // The sound core's output mode, which the game asks for with
     // __sceSasGetOutputmode.
     u32 sasOutputMode = 0;
+
+    // The sound channel the game pushes its samples into.
+    HleAudioChannel audio;
+
+    // How often the scheduler had to pick another thread. The host test
+    // uses it to show how much of the run is spent switching threads.
+    u64 scheduleCount = 0;
+
+    // The name of the API that is running right now. The host test shows
+    // it when a run gets stuck.
+    const char *currentApi = nullptr;
 
     // True once the game has locked the volatile memory region.
     bool volatileMemoryLocked = false;

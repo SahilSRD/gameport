@@ -13,41 +13,69 @@ namespace psp {
 namespace {
 
 void apiAudioOutput2Reserve(Cpu &cpu, HleContext &context) {
-    (void)context;
-    const u32 channel = argument(cpu, 0);
-    const u32 sampleRate = argument(cpu, 1);
-    const u32 bits = argument(cpu, 2);
-    (void)sampleRate;
-    (void)bits;
-    // The port reserves a single stereo pair.
-    returnValue(cpu, channel == 0 ? 0 : kPspErrorInvalidArgument);
+    // sceAudioOutput2Reserve(sampleCount). The count is the number of
+    // stereo frames in each buffer the game hands over afterwards.
+    const u32 sampleCount = argument(cpu, 0) & 0x7FFFFFFFu;
+    if (sampleCount < 17 || sampleCount > 4111) {
+        returnValue(cpu, kPspErrorInvalidArgument);
+        return;
+    }
+    if (context.audio.reserved) {
+        returnValue(cpu, kPspErrorAlready);
+        return;
+    }
+    context.audio.sampleCount = sampleCount;
+    context.audio.playing.clear();
+    context.audio.reserved = true;
+    returnValue(cpu, kPspOk);
 }
 
 void apiAudioOutput2Release(Cpu &cpu, HleContext &context) {
     (void)context;
-    const u32 channel = argument(cpu, 0);
-    (void)channel;
     returnValue(cpu, kPspOk);
 }
 
 void apiAudioOutput2OutputBlocking(Cpu &cpu, HleContext &context) {
-    (void)context;
-    const u32 channel = argument(cpu, 0);
-    const u32 volume = argument(cpu, 1);
-    const u32 buffer = argument(cpu, 2);
-    (void)channel;
-    (void)volume;
+    // sceAudioOutput2OutputBlocking(volume, buffer).
+    const u32 volume = argument(cpu, 0);
+    const u32 buffer = argument(cpu, 1);
     (void)buffer;
+    if (volume > 0xFFFFFu) {
+        returnValue(cpu, kPspErrorInvalidArgument);
+        return;
+    }
+    if (!context.audio.reserved) {
+        returnValue(cpu, kPspErrorInvalidArgument);
+        return;
+    }
+
+    // The hardware plays the samples at the sample rate and holds two
+    // buffers. Once both are in flight the call has to wait until the
+    // older one has been played. This is what keeps the game's sound
+    // thread from spinning through the whole frame budget.
+    const u64 duration =
+        (static_cast<u64>(context.audio.sampleCount) * 1000ull) /
+        context.audio.sampleRate;
+    if (context.audio.playing.size() >= 2) {
+        const u64 readyAt = context.audio.playing.front();
+        context.audio.playing.pop_front();
+        if (readyAt > context.clock) {
+            context.sleepCurrent(readyAt - context.clock);
+        }
+    }
+    context.audio.playing.push_back(context.clock + duration);
     returnValue(cpu, kPspOk);
 }
 
 void apiAudioOutput2GetRestSample(Cpu &cpu, HleContext &context) {
-    (void)context;
-    const u32 address = argument(cpu, 0);
-    if (context.memory != nullptr && address != 0) {
-        context.memory->write32(address, 0);
+    // The number of sample slots the hardware still has free.
+    if (!context.audio.reserved) {
+        returnValue(cpu, kPspErrorInvalidArgument);
+        return;
     }
-    returnValue(cpu, kPspOk);
+    const u32 free = context.audio.sampleCount *
+                     (2u - static_cast<u32>(context.audio.playing.size()));
+    returnValue(cpu, static_cast<s32>(free));
 }
 
 void apiAudioChReserve(Cpu &cpu, HleContext &context) {

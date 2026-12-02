@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -349,6 +350,8 @@ int main(int argc, char **argv) {
     HleContext context;
     context.memory = &memory;
     context.platform = &platform;
+    gameport::psp::GeContext ge(memory);
+    context.ge = &ge;
     // The heap and the stacks live in the kernel's RAM, above the scratch
     // pad.
     context.heapBase = 0x00200000;
@@ -356,6 +359,11 @@ int main(int argc, char **argv) {
     context.stackTop = 0x00800000;
     context.stackLimit = 0x00400000;
     context.traceCalls = true;
+    // GAMEPORT_TRACE_CALLS sets how many calls of each symbol are
+    // written to the log.
+    if (const char *limit = std::getenv("GAMEPORT_TRACE_CALLS")) {
+        context.traceCallLimit = std::strtoull(limit, nullptr, 10);
+    }
 
     HleRegistry registry;
     HleModule hle(registry, module, context);
@@ -386,6 +394,40 @@ int main(int argc, char **argv) {
             std::fprintf(traceFile, "%08X %08X\n", pc, instruction);
         }
     });
+
+    // GAMEPORT_WATCHDOG makes the test report where the guest is when it
+    // has not moved for a while, which shows a call that never returns.
+    if (std::getenv("GAMEPORT_WATCHDOG") != nullptr) {
+        static std::vector<std::pair<u32, u32>> *watchedHistory = &history;
+        static gameport::psp::Cpu *watchedCpu = &cpu;
+        static HleContext *watchedContext = &context;
+        struct sigaction action = {};
+        action.sa_handler = [](int) {
+            char buffer[256];
+            const int length =
+                std::snprintf(buffer, sizeof(buffer),
+                              "\nwatchdog: pc=0x%08X api=%s\n",
+                              watchedCpu->pc(),
+                              watchedContext->currentApi != nullptr
+                                  ? watchedContext->currentApi
+                                  : "(none)");
+            ssize_t ignored = write(STDERR_FILENO, buffer, length);
+            (void)ignored;
+            const std::vector<std::pair<u32, u32>> &recent = *watchedHistory;
+            const size_t shown = recent.size() < 16 ? recent.size() : 16;
+            for (size_t i = recent.size() - shown; i < recent.size(); ++i) {
+                const int line = std::snprintf(buffer, sizeof(buffer),
+                                               "watchdog:   %08X %08X\n",
+                                               recent[i].first, recent[i].second);
+                ignored = write(STDERR_FILENO, buffer, line);
+                (void)ignored;
+            }
+            _exit(3);
+        };
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGALRM, &action, nullptr);
+        alarm(10);
+    }
 
     // The module's entry point runs on the main thread.
     auto mainThread = std::make_unique<gameport::psp::HleThread>();
@@ -445,8 +487,41 @@ int main(int argc, char **argv) {
 
     cpu.reset(module.entryPoint);
     cpu.setReg(gameport::psp::kRegSp, context.currentThread->stackTop);
+    if (std::getenv("GAMEPORT_PC_SAMPLES") != nullptr) {
+        cpu.setPcSampling(true);
+    }
 
-    const u64 executed = cpu.run(budget);
+    // GAMEPORT_PROGRESS makes the test report where the guest is every
+    // few million instructions, which shows where a run gets stuck.
+    const u64 progressStep =
+        std::getenv("GAMEPORT_PROGRESS") != nullptr ? 1000000 : 0;
+
+    u64 executed = 0;
+    const auto started = std::chrono::steady_clock::now();
+    while (executed < budget) {
+        const u64 chunk =
+            progressStep != 0 && budget - executed > progressStep
+                ? progressStep
+                : budget - executed;
+        const u64 done = cpu.run(chunk);
+        executed += done;
+        if (progressStep != 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const double seconds =
+                std::chrono::duration<double>(now - started).count();
+            std::printf("progress: %llu instructions, pc=0x%08X, clock=%llu, "
+                        "api=%llu, switches=%llu, %.1fs\n",
+                        static_cast<unsigned long long>(executed), cpu.pc(),
+                        static_cast<unsigned long long>(context.clock),
+                        static_cast<unsigned long long>(cpu.syscallCount()),
+                        static_cast<unsigned long long>(context.scheduleCount),
+                        seconds);
+            std::fflush(stdout);
+        }
+        if (done < chunk) {
+            break;
+        }
+    }
 
     // The same dump again, so that the writes the guest made can be seen.
     if (const char *path = std::getenv("GAMEPORT_DUMP_IMAGE")) {
@@ -463,12 +538,24 @@ int main(int argc, char **argv) {
 
     // GAMEPORT_DUMP_REGION writes any region of the guest's memory out, so
     // that the display lists the game builds in the scratch pad can be
-    // looked at. The value is "address:size:file name".
-    if (const char *region = std::getenv("GAMEPORT_DUMP_REGION")) {
-        unsigned long address = 0;
-        unsigned long size = 0;
-        char name[512] = {};
-        if (std::sscanf(region, "%lx:%lx:%511s", &address, &size, name) == 3) {
+    // looked at. The value is "address:size:file name". Several regions can
+    // be given at once, separated by commas.
+    if (const char *regions = std::getenv("GAMEPORT_DUMP_REGION")) {
+        std::string rest = regions;
+        while (!rest.empty()) {
+            const size_t comma = rest.find(',');
+            std::string one = rest.substr(0, comma);
+            if (comma == std::string::npos) {
+                rest.clear();
+            } else {
+                rest = rest.substr(comma + 1);
+            }
+            unsigned long address = 0;
+            unsigned long size = 0;
+            char name[512] = {};
+            if (std::sscanf(one.c_str(), "%lx:%lx:%511s", &address, &size, name) != 3) {
+                continue;
+            }
             std::FILE *out = std::fopen(name, "wb");
             const u8 *bytes = memory.hostPointer(static_cast<u32>(address));
             if (out != nullptr && bytes != nullptr) {
@@ -482,12 +569,78 @@ int main(int argc, char **argv) {
         }
     }
 
+    // GAMEPORT_DUMP_FRAMEBUFFER writes the framebuffer the game drew into
+    // out as a PPM file, so that the geometry engine's work can be looked
+    // at.
+    if (const char *path = std::getenv("GAMEPORT_DUMP_FRAMEBUFFER")) {
+        const u32 width = ge.displayWidth();
+        const u32 height = ge.displayHeight();
+        std::vector<u8> pixels;
+        ge.readDisplayFramebuffer(&pixels);
+        std::FILE *out = std::fopen(path, "wb");
+        if (out != nullptr) {
+            std::fprintf(out, "P6\n%u %u\n255\n", width, height);
+            for (u32 y = 0; y < height && y * width * 4 + width * 4 <= pixels.size();
+                 ++y) {
+                for (u32 x = 0; x < width; ++x) {
+                    const u8 *pixel = pixels.data() + (y * width + x) * 4;
+                    std::fwrite(pixel, 1, 3, out);
+                }
+            }
+            std::fclose(out);
+        }
+        std::printf("framebuffer %ux%u written to %s\n", width, height, path);
+        std::printf("geometry engine: %llu commands, %llu draws, %llu unknown\n",
+                    static_cast<unsigned long long>(ge.commandCount()),
+                    static_cast<unsigned long long>(ge.drawCount()),
+                    static_cast<unsigned long long>(ge.unknownCount()));
+        std::printf("geometry engine: %llu pixels written, %llu triangles culled\n",
+                    static_cast<unsigned long long>(ge.pixelCount()),
+                    static_cast<unsigned long long>(ge.culledCount()));
+        std::printf("geometry engine: %llu bright pixels\n",
+                    static_cast<unsigned long long>(ge.brightPixelCount()));
+    }
+
     if (!cpu.valueWatchHits().empty()) {
         std::printf("the watched value appeared in a register:\n");
         for (const gameport::psp::ValueWatchHit &hit : cpu.valueWatchHits()) {
             std::printf("  pc=0x%08X insn=%08X\n", hit.pc, hit.instruction);
             for (u32 i = 0; i < 32; ++i) {
                 std::printf("    r%-2u = 0x%08X\n", i, hit.registers[i]);
+            }
+        }
+    }
+
+    if (const char *sampleSetting = std::getenv("GAMEPORT_PC_SAMPLES")) {
+        // The places the guest spent the most time, with the number of
+        // samples each of them collected.
+        std::vector<std::pair<u64, u32>> samples;
+        samples.reserve(cpu.pcSamples().size());
+        for (const auto &entry : cpu.pcSamples()) {
+            samples.push_back({entry.second, entry.first});
+        }
+        std::sort(samples.begin(), samples.end(),
+                  [](const std::pair<u64, u32> &a, const std::pair<u64, u32> &b) {
+                      return a.first > b.first;
+                  });
+        if (sampleSetting[0] == '/') {
+            // The name of a file to write the whole table to.
+            std::FILE *out = std::fopen(sampleSetting, "w");
+            if (out != nullptr) {
+                for (const auto &entry : samples) {
+                    std::fprintf(out, "0x%08X %llu\n", entry.second,
+                                 static_cast<unsigned long long>(entry.first));
+                }
+                std::fclose(out);
+            }
+            std::printf("%zu program counter samples written to %s\n",
+                        samples.size(), sampleSetting);
+        } else {
+            const size_t wanted = std::strtoul(sampleSetting, nullptr, 0);
+            std::printf("the places the guest spent the most time:\n");
+            for (size_t i = 0; i < samples.size() && i < wanted; ++i) {
+                std::printf("  0x%08X  %llu samples\n", samples[i].second,
+                            static_cast<unsigned long long>(samples[i].first));
             }
         }
     }
@@ -575,6 +728,10 @@ int main(int argc, char **argv) {
     } else {
         std::printf("stopped at 0x%08X after the instruction budget\n",
                     cpu.pc());
+        std::printf("\nthe call stack:\n");
+        for (u32 address : cpu.callStack()) {
+            std::printf("  0x%08X\n", address);
+        }
         std::printf("\nthe last instructions before the stop:\n");
         for (const auto &entry : history) {
             std::printf("  0x%08X: %08X\n", entry.first, entry.second);
@@ -604,9 +761,10 @@ int main(int argc, char **argv) {
          context.threads) {
         static const char *kStates[] = {"created", "runnable", "sleeping",
                                         "waiting", "terminated"};
-        std::printf("  id=0x%X entry=0x%08X priority=%u state=%s%s\n",
+        std::printf("  id=0x%X entry=0x%08X priority=%u state=%s pc=0x%08X%s\n",
                     thread->id, thread->entry, thread->priority,
                     kStates[static_cast<int>(thread->state)],
+                    thread->cpuState.pc,
                     thread.get() == context.currentThread ? " (current)" : "");
     }
 

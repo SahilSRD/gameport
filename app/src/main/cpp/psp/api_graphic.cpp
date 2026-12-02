@@ -6,6 +6,8 @@
 // itself is stored verbatim and the calls that consume it are answered
 // without doing any work.
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "psp/api_common.h"
@@ -15,27 +17,62 @@ namespace psp {
 
 namespace {
 
+// The number the firmware gives a display list.
+//
+// The engine numbers its lists from zero, but the number the game gets
+// back has a marker in it so that a list number cannot be mistaken for
+// an error code. The game hands the number back when it moves the stall
+// address of a list on, so the marker has to be taken off again first.
+constexpr u32 kGeListIdMagic = 0x35000000;
+
+// The states sceGeListSync and sceGeDrawSync report.
+constexpr u32 kGeListCompleted = 0;
+constexpr u32 kGeListQueued = 1;
+constexpr u32 kGeListDrawing = 2;
+constexpr u32 kGeListStalling = 3;
+constexpr u32 kGeListPaused = 4;
+
+// Whether the lists the game hands to the engine are written to the
+// log. The environment variable holds the number of lists to trace.
+bool traceEnqueue() {
+    static const int count = []() {
+        const char *value = std::getenv("GAMEPORT_GE_TRACE");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    static int traced = 0;
+    if (count <= 0 || traced >= count) {
+        return false;
+    }
+    ++traced;
+    return true;
+}
+
 void apiDisplaySetMode(Cpu &cpu, HleContext &context) {
-    (void)context;
-    const u32 width = argument(cpu, 0);
-    const u32 height = argument(cpu, 1);
-    const u32 format = argument(cpu, 2);
-    (void)width;
-    (void)height;
-    (void)format;
+    // sceDisplaySetMode(displayMode, width, height).
+    const u32 displayMode = argument(cpu, 0);
+    const u32 width = argument(cpu, 1);
+    const u32 height = argument(cpu, 2);
+    (void)displayMode;
+    if (context.ge != nullptr) {
+        context.ge->setDisplaySize(width, height);
+    }
     returnValue(cpu, kPspOk);
 }
 
 void apiDisplaySetFrameBuf(Cpu &cpu, HleContext &context) {
-    (void)context;
+    // sceDisplaySetFrameBuf(address, stride, format, sync).
+    //
+    // The address is a pointer into the video RAM, the stride is the
+    // number of pixels in a row and the format says how many bits each
+    // pixel takes.
     const u32 address = argument(cpu, 0);
-    const u32 width = argument(cpu, 1);
-    const u32 height = argument(cpu, 2);
-    const u32 format = argument(cpu, 3);
-    (void)address;
-    (void)width;
-    (void)height;
-    (void)format;
+    const u32 stride = argument(cpu, 1);
+    const u32 format = argument(cpu, 2);
+    const u32 sync = argument(cpu, 3);
+    (void)sync;
+    if (context.ge != nullptr) {
+        context.ge->setDisplayFramebuffer(address, stride, format);
+    }
     returnValue(cpu, kPspOk);
 }
 
@@ -56,40 +93,120 @@ void apiDisplaySetVblankCallback(Cpu &cpu, HleContext &context) {
 }
 
 void apiGeDrawSync(Cpu &cpu, HleContext &context) {
-    (void)context;
-    returnValue(cpu, kPspOk);
+    // sceGeDrawSync(mode).
+    //
+    // With mode zero the call waits until the engine has finished
+    // everything it was given, and the lists that have finished are
+    // freed so that the engine can use their numbers again. With mode
+    // one the call only says where the engine has got to.
+    const u32 mode = argument(cpu, 0);
+    if (context.ge == nullptr) {
+        returnValue(cpu, kPspOk);
+        return;
+    }
+    if (mode == 0) {
+        context.ge->completeAllLists();
+        returnValue(cpu, kPspOk);
+        return;
+    }
+    returnValue(cpu, static_cast<s32>(context.ge->drawSyncState()));
 }
 
 void apiGeListSync(Cpu &cpu, HleContext &context) {
-    (void)context;
-    returnValue(cpu, kPspOk);
+    // sceGeListSync(list, mode).
+    //
+    // With mode zero the call waits for the list to finish. The engine
+    // here runs the lists as the game hands them over, so a list that
+    // has not finished is one the game is still filling in and there is
+    // nothing to wait for.
+    const u32 list = argument(cpu, 0);
+    const u32 mode = argument(cpu, 1);
+    if (context.ge == nullptr) {
+        returnValue(cpu, kPspOk);
+        return;
+    }
+    const int id = static_cast<int>(list ^ kGeListIdMagic);
+    if (mode == 0) {
+        returnValue(cpu, static_cast<s32>(kGeListCompleted));
+        return;
+    }
+    returnValue(cpu, static_cast<s32>(context.ge->listSyncState(id)));
 }
 
 void apiGeListEnQueue(Cpu &cpu, HleContext &context) {
-    (void)context;
+    // sceGeListEnQueue(list, stall, callback, parameters).
+    //
+    // The list is the display list the game built, the stall is the
+    // address the engine may not pass and the callback is the
+    // interrupt handler for the list.
+    //
+    // The game hands the list over before it has filled it in, so the
+    // engine stops at the stall address and waits there until the game
+    // moves the stall address on.
     const u32 list = argument(cpu, 0);
-    const u32 size = argument(cpu, 1);
-    const u32 address = argument(cpu, 2);
-    (void)list;
-    (void)size;
-    (void)address;
-    returnValue(cpu, kPspOk);
+    const u32 stall = argument(cpu, 1);
+    const u32 callback = argument(cpu, 2);
+    const u32 parameters = argument(cpu, 3);
+    if (context.ge == nullptr) {
+        returnValue(cpu, static_cast<s32>(kGeListIdMagic));
+        return;
+    }
+    if (traceEnqueue()) {
+        // The first words of the list, so that the list the game
+        // built can be looked at.
+        std::printf("ge: enqueue list 0x%08X stall 0x%08X from pc 0x%08X\n",
+                    list, stall, cpu.pc());
+        for (u32 address : cpu.callStack()) {
+            std::printf("ge:   called from 0x%08X\n", address);
+        }
+        const u8 *bytes = context.memory != nullptr
+                             ? context.memory->hostPointer(list)
+                             : nullptr;
+        if (bytes != nullptr) {
+            for (u32 word = 0; word < 16; ++word) {
+                u32 value = 0;
+                std::memcpy(&value, bytes + word * 4, sizeof(value));
+                std::printf("ge:   %08X  %08X\n", list + word * 4, value);
+            }
+        }
+    }
+    const int id = context.ge->enqueueList(list, stall, callback, parameters);
+    // The engine hands back the number of the list.
+    returnValue(cpu, static_cast<s32>(kGeListIdMagic ^ static_cast<u32>(id)));
 }
 
 void apiGeListEnQueueHead(Cpu &cpu, HleContext &context) {
-    (void)context;
+    // The same as sceGeListEnQueue, but the list jumps to the front of
+    // the queue.
     const u32 list = argument(cpu, 0);
-    const u32 size = argument(cpu, 1);
-    const u32 address = argument(cpu, 2);
-    (void)list;
-    (void)size;
-    (void)address;
-    returnValue(cpu, kPspOk);
+    const u32 stall = argument(cpu, 1);
+    const u32 callback = argument(cpu, 2);
+    const u32 parameters = argument(cpu, 3);
+    if (context.ge == nullptr) {
+        returnValue(cpu, static_cast<s32>(kGeListIdMagic));
+        return;
+    }
+    const int id = context.ge->enqueueList(list, stall, callback, parameters, true);
+    returnValue(cpu, static_cast<s32>(kGeListIdMagic ^ static_cast<u32>(id)));
 }
 
 void apiGeListUpdateStallAddr(Cpu &cpu, HleContext &context) {
-    (void)context;
-    returnValue(cpu, kPspOk);
+    // sceGeListUpdateStallAddr(list, stall).
+    //
+    // The game has filled the list in up to the new stall address, so
+    // the engine may now run on that far.
+    const u32 list = argument(cpu, 0);
+    const u32 stall = argument(cpu, 1);
+    if (context.ge == nullptr) {
+        returnValue(cpu, kPspOk);
+        return;
+    }
+    const int id = static_cast<int>(list ^ kGeListIdMagic);
+    if (context.ge->updateStall(id, stall)) {
+        returnValue(cpu, kPspOk);
+        return;
+    }
+    returnValue(cpu, static_cast<s32>(0x80000025));
 }
 
 void apiGeEdramGetSize(Cpu &cpu, HleContext &context) {
