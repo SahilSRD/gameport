@@ -109,19 +109,29 @@ tools/extract_iso.sh \
   "/sdcard/REA/Game1/Prince of Persia - The Forgotten Sands (Asia) (En) (v1.01).iso" \
   work/iso
 
-# 2. Unpack the Jade BIG bigfile.
-python3 tools/extract_bigfile.py \
-  work/iso/PSP_GAME/USRDIR/IFRIT_BIN_PSP.BF -o work/bigfile --extract
+# 2. Stage the tree the native loader reads. The tool copies the whole
+#    UMD into app/src/main/assets/game/disc0/, skipping the 293 MB of
+#    PMF videos unless --no-skip-videos is given, and stages the
+#    decrypted module as game/eboot.bin. It refuses to write anywhere
+#    git would track.
+tools/decrypt_eboot.sh
+python3 tools/build_assets.py --iso work/iso
+```
 
-# 3. Decode the sound packages.
-python3 tools/extract_sound.py \
-  work/iso/PSP_GAME/USRDIR/sound/bin/PSP/Packages -o work/sound
+The staged tree is one directory per PSP device, so the PSP path
+`disc0:/PSP_GAME/USRDIR/IFRIT_BIN_PSP.BF` becomes the asset
+`game/disc0/PSP_GAME/USRDIR/IFRIT_BIN_PSP.BF`:
 
-# 4. Stage everything the loader expects.
-mkdir -p app/src/main/assets/game/{data,sound,video,fonts,levels}
-cp -a work/bigfile/.  app/src/main/assets/game/data/
-cp -a work/sound/.     app/src/main/assets/game/sound/
-cp -a work/iso/PSP_GAME/USRDIR/video/. app/src/main/assets/game/video/
+```
+app/src/main/assets/game/
+  eboot.bin                              the decrypted main module
+  disc0/PSP_GAME/SYSDIR/...
+  disc0/PSP_GAME/USRDIR/IFRIT_BIN_PSP.BF
+  disc0/PSP_GAME/USRDIR/JADE_PSP.INI
+  disc0/PSP_GAME/USRDIR/images/...
+  disc0/PSP_GAME/USRDIR/psp/...          the EBOOT modules
+  disc0/PSP_GAME/USRDIR/sound/bin/...    the sound packages
+  disc0/PSP_GAME/USRDIR/video/...        only with --no-skip-videos
 ```
 
 The expected layout, file names and the extensions that are stored **uncompressed** inside
@@ -134,7 +144,7 @@ in `app/build.gradle.kts` lists those extensions (`bin`, `gao*`, `pmf`, `spk`, `
 ```
 Java (MainActivity)                Native (libgameport.so)
 ───────────────────                ───────────────────────
-GLSurfaceView  ──onSurfaceCreated──▶ nativeInit()   ─▶ Engine::initialize()
+GLSurfaceView  ──onSurfaceCreated──▶ nativeInit(assets, filesDir) ─▶ Engine::initialize()
                ──onSurfaceChanged──▶ nativeResize() ─▶ Engine::resize()
                ──onDrawFrame───────▶ nativeRender() ─▶ Engine::render()
                ──onTouchEvent──────▶ nativeTouch()  ─▶ Engine::onTouch()
@@ -160,7 +170,7 @@ other symbol in the library stays hidden (`-fvisibility=hidden`).
 
 | JNI symbol | Java declaration | Purpose |
 |---|---|---|
-| `Java_com_gameport_MainActivity_nativeInit` | `private native boolean nativeInit()` | create the engine + renderer |
+| `Java_com_gameport_MainActivity_nativeInit` | `private native boolean nativeInit(AssetManager, String)` | create the engine, the asset file system and the guest |
 | `Java_com_gameport_MainActivity_nativeResize` | `private native void nativeResize(int, int)` | propagate the surface size |
 | `Java_com_gameport_MainActivity_nativeRender` | `private native void nativeRender(float)` | render one frame |
 | `Java_com_gameport_MainActivity_nativeTouch` | `private native void nativeTouch(int, float, float)` | forward a touch event |
