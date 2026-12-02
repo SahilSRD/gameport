@@ -1,5 +1,6 @@
 // api_io.cpp - the PSP's file system APIs.
 
+#include <cstdio>
 #include <cstring>
 
 #include "psp/api_common.h"
@@ -26,6 +27,10 @@ void apiOpen(Cpu &cpu, HleContext &context) {
         return;
     }
     const int handle = context.platform->open(path, flags, mode);
+    if (context.traceCalls) {
+        std::printf("io: open \"%s\" flags 0x%08X -> %d\n", path.c_str(), flags,
+                    handle);
+    }
     returnValue(cpu, handle);
 }
 
