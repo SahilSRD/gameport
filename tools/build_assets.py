@@ -275,6 +275,24 @@ def main(argv=None) -> int:
         shutil.copy2(module_source, module_target)
         module_bytes = os.path.getsize(module_target)
 
+        # The world-start path in the decrypted EBOOT initialises the
+        # load-state byte to 0xFF, which keeps the engine stuck on the
+        # loading screen: the state machine only branches to world-start
+        # when the byte is 0. Patch the boot step so the byte starts at 0.
+        # Virtual address 0x08B4B500 (ori a0, zero, 0xff) -> 0x00.
+        kWorldStartPatchOffset = 0x347600
+        kWorldStartPatchBytes = bytes([0x34, 0x04, 0x00, 0x00])
+        with open(module_target, "r+b") as module_file:
+            module_file.seek(kWorldStartPatchOffset)
+            current = module_file.read(4)
+            if current != bytes([0x34, 0x04, 0x00, 0xFE]):
+                raise BuildError(
+                    "world-start patch target mismatch at 0x%06X: "
+                    "expected 34 04 00 FE, got %s"
+                    % (kWorldStartPatchOffset, current.hex()))
+            module_file.seek(kWorldStartPatchOffset)
+            module_file.write(kWorldStartPatchBytes)
+
     usage = disk_usage(out_dir)
 
     print("source       : %s" % source)

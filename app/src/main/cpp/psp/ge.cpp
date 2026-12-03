@@ -537,6 +537,11 @@ class GeListRunner {
         float b = 1.0f;
         float a = 1.0f;
         float inverseW = 1.0f;
+        // Normalised device coordinates before the viewport transform,
+        // kept so that triangles can be clipped against the view frustum.
+        float ndcX = 0.0f;
+        float ndcY = 0.0f;
+        float ndcZ = 0.0f;
     };
 
     // The offsets of the parts inside one vertex.
@@ -568,6 +573,7 @@ class GeListRunner {
     void transform(Vertex *vertex) const;
     void draw(u32 primitive, u32 count);
     void drawTriangle(const Vertex &a, const Vertex &b, const Vertex &c);
+    void clipAndDrawTriangle(const Vertex &a, const Vertex &b, const Vertex &c);
     void drawLine(const Vertex &a, const Vertex &b);
     void drawPoint(const Vertex &a);
     void drawRectangle(const Vertex &a, const Vertex &b);
@@ -837,13 +843,16 @@ void GeListRunner::transform(Vertex *vertex) const {
         w = 1.0f;
     }
     vertex->inverseW = 1.0f / w;
-    const float x = position[0] * vertex->inverseW;
-    const float y = position[1] * vertex->inverseW;
-    const float z = position[2] * vertex->inverseW;
+    const float ndcX = position[0] * vertex->inverseW;
+    const float ndcY = position[1] * vertex->inverseW;
+    const float ndcZ = position[2] * vertex->inverseW;
+    vertex->ndcX = ndcX;
+    vertex->ndcY = ndcY;
+    vertex->ndcZ = ndcZ;
 
-    vertex->x = owner_.viewportXScale_ * x + owner_.viewportXCenter_ - owner_.offsetX_;
-    vertex->y = owner_.viewportYScale_ * y + owner_.viewportYCenter_ - owner_.offsetY_;
-    vertex->z = owner_.viewportZScale_ * z + owner_.viewportZCenter_;
+    vertex->x = owner_.viewportXScale_ * ndcX + owner_.viewportXCenter_ - owner_.offsetX_;
+    vertex->y = owner_.viewportYScale_ * ndcY + owner_.viewportYCenter_ - owner_.offsetY_;
+    vertex->z = owner_.viewportZScale_ * ndcZ + owner_.viewportZCenter_;
 }
 
 Color GeListRunner::sampleTexture(float u, float v) const {
@@ -1459,6 +1468,154 @@ void GeListRunner::clipToScissor(int *left, int *top, int *right,
     }
 }
 
+// Clips one triangle against the view frustum in normalised device
+// coordinates, then applies the viewport transform to each surviving
+// vertex and draws every output triangle.
+//
+// Sutherland-Hodgman clipping is applied against the six NDC planes:
+// -1 <= ndcX <= 1, -1 <= ndcY <= 1, -1 <= ndcZ <= 1. A triangle that lies
+// entirely outside any plane is dropped; one that crosses a plane is split
+// into one or more smaller triangles. All vertex attributes (colour,
+// texture coordinates, inverseW) are interpolated at the clip points.
+//
+// The output vertices are already viewport-transformed, so drawTriangle
+// can be called on them directly.
+void GeListRunner::clipAndDrawTriangle(const Vertex &a, const Vertex &b,
+                                       const Vertex &c) {
+    // A triangle with a coordinate that is not a number has no shape.
+    if (!std::isfinite(a.ndcX) || !std::isfinite(a.ndcY) || !std::isfinite(a.ndcZ) ||
+        !std::isfinite(b.ndcX) || !std::isfinite(b.ndcY) || !std::isfinite(b.ndcZ) ||
+        !std::isfinite(c.ndcX) || !std::isfinite(c.ndcY) || !std::isfinite(c.ndcZ)) {
+        return;
+    }
+
+    // Each clip plane: the "inside" test and the interpolation factor for
+    // an edge crossing the plane. inside(p) is true when p is on the
+    // visible side of the plane. t is the fraction along the edge from s
+    // to e at which the plane is crossed (0 = at s, 1 = at e).
+    struct ClipPlane {
+        bool (*inside)(float ndcX, float ndcY, float ndcZ);
+        float (*t)(const Vertex &s, const Vertex &e);
+    };
+
+    auto insideLeft = [](float x, float, float) { return x >= -1.0f; };
+    auto insideRight = [](float x, float, float) { return x <= 1.0f; };
+    auto insideBottom = [](float, float y, float) { return y >= -1.0f; };
+    auto insideTop = [](float, float y, float) { return y <= 1.0f; };
+    auto insideNear = [](float, float, float z) { return z >= -1.0f; };
+    auto insideFar = [](float, float, float z) { return z <= 1.0f; };
+
+    auto tLeft = [](const Vertex &s, const Vertex &e) {
+        return (-1.0f - s.ndcX) / (e.ndcX - s.ndcX);
+    };
+    auto tRight = [](const Vertex &s, const Vertex &e) {
+        return (1.0f - s.ndcX) / (e.ndcX - s.ndcX);
+    };
+    auto tBottom = [](const Vertex &s, const Vertex &e) {
+        return (-1.0f - s.ndcY) / (e.ndcY - s.ndcY);
+    };
+    auto tTop = [](const Vertex &s, const Vertex &e) {
+        return (1.0f - s.ndcY) / (e.ndcY - s.ndcY);
+    };
+    auto tNear = [](const Vertex &s, const Vertex &e) {
+        return (-1.0f - s.ndcZ) / (e.ndcZ - s.ndcZ);
+    };
+    auto tFar = [](const Vertex &s, const Vertex &e) {
+        return (1.0f - s.ndcZ) / (e.ndcZ - s.ndcZ);
+    };
+
+    const ClipPlane planes[6] = {
+        {insideLeft, tLeft},
+        {insideRight, tRight},
+        {insideBottom, tBottom},
+        {insideTop, tTop},
+        {insideNear, tNear},
+        {insideFar, tFar},
+    };
+
+    // Interpolates vertex e toward s by fraction t (t=0 -> s, t=1 -> e),
+    // for the attributes that survive clipping.
+    auto interpolate = [](const Vertex &s, const Vertex &e, float t,
+                          Vertex &out) {
+        const float invT = 1.0f - t;
+        out.ndcX = s.ndcX * invT + e.ndcX * t;
+        out.ndcY = s.ndcY * invT + e.ndcY * t;
+        out.ndcZ = s.ndcZ * invT + e.ndcZ * t;
+        out.u = s.u * invT + e.u * t;
+        out.v = s.v * invT + e.v * t;
+        out.r = s.r * invT + e.r * t;
+        out.g = s.g * invT + e.g * t;
+        out.b = s.b * invT + e.b * t;
+        out.a = s.a * invT + e.a * t;
+        out.inverseW = s.inverseW * invT + e.inverseW * t;
+    };
+
+    // Sutherland-Hodgman: clip the input vertex list against each plane in
+    // turn, producing a new list for the next plane.
+    std::vector<Vertex> output = {a, b, c};
+    for (const ClipPlane &plane : planes) {
+        if (output.empty()) {
+            break;
+        }
+        std::vector<Vertex> input = std::move(output);
+        output.clear();
+        const size_t count = input.size();
+        for (size_t i = 0; i < count; ++i) {
+            const Vertex &current = input[i];
+            const Vertex &next = input[(i + 1) % count];
+            const bool currentIn = plane.inside(current.ndcX, current.ndcY,
+                                                current.ndcZ);
+            const bool nextIn = plane.inside(next.ndcX, next.ndcY, next.ndcZ);
+            if (currentIn) {
+                if (nextIn) {
+                    // Both inside: keep the next vertex.
+                    output.push_back(next);
+                } else {
+                    // Leaving the visible region: emit the intersection.
+                    const float t = plane.t(current, next);
+                    Vertex clipped;
+                    interpolate(current, next, t, clipped);
+                    output.push_back(clipped);
+                }
+            } else if (nextIn) {
+                // Entering the visible region: emit the intersection, then
+                // the next vertex.
+                const float t = plane.t(current, next);
+                Vertex clipped;
+                interpolate(current, next, t, clipped);
+                output.push_back(clipped);
+                output.push_back(next);
+            }
+            // Both outside: emit nothing.
+        }
+    }
+
+    // Draw every surviving triangle from the clipped polygon. A polygon
+    // with n vertices produces n-2 triangles by fanning from the first.
+    for (size_t i = 1; i + 1 < output.size(); ++i) {
+        Vertex v0 = output[0];
+        Vertex v1 = output[i];
+        Vertex v2 = output[i + 1];
+        // Apply the viewport transform to the NDC coordinates.
+        v0.x = owner_.viewportXScale_ * v0.ndcX + owner_.viewportXCenter_ -
+               owner_.offsetX_;
+        v0.y = owner_.viewportYScale_ * v0.ndcY + owner_.viewportYCenter_ -
+               owner_.offsetY_;
+        v0.z = owner_.viewportZScale_ * v0.ndcZ + owner_.viewportZCenter_;
+        v1.x = owner_.viewportXScale_ * v1.ndcX + owner_.viewportXCenter_ -
+               owner_.offsetX_;
+        v1.y = owner_.viewportYScale_ * v1.ndcY + owner_.viewportYCenter_ -
+               owner_.offsetY_;
+        v1.z = owner_.viewportZScale_ * v1.ndcZ + owner_.viewportZCenter_;
+        v2.x = owner_.viewportXScale_ * v2.ndcX + owner_.viewportXCenter_ -
+               owner_.offsetX_;
+        v2.y = owner_.viewportYScale_ * v2.ndcY + owner_.viewportYCenter_ -
+               owner_.offsetY_;
+        v2.z = owner_.viewportZScale_ * v2.ndcZ + owner_.viewportZCenter_;
+        drawTriangle(v0, v1, v2);
+    }
+}
+
 void GeListRunner::drawTriangle(const Vertex &a, const Vertex &b, const Vertex &c) {
     // A triangle with a coordinate that is not a number has no shape, and
     // the engine drops it.
@@ -1684,23 +1841,25 @@ void GeListRunner::draw(u32 primitive, u32 count) {
         break;
     case kGePrimTriangles:
         for (size_t index = 0; index + 2 < vertices.size(); index += 3) {
-            drawTriangle(vertices[index], vertices[index + 1], vertices[index + 2]);
+            clipAndDrawTriangle(vertices[index], vertices[index + 1],
+                                vertices[index + 2]);
         }
         break;
     case kGePrimTriangleStrip:
         for (size_t index = 0; index + 2 < vertices.size(); ++index) {
             if ((index & 1) != 0) {
-                drawTriangle(vertices[index + 1], vertices[index],
-                             vertices[index + 2]);
+                clipAndDrawTriangle(vertices[index + 1], vertices[index],
+                                    vertices[index + 2]);
             } else {
-                drawTriangle(vertices[index], vertices[index + 1],
-                             vertices[index + 2]);
+                clipAndDrawTriangle(vertices[index], vertices[index + 1],
+                                    vertices[index + 2]);
             }
         }
         break;
     case kGePrimTriangleFan:
         for (size_t index = 1; index + 1 < vertices.size(); ++index) {
-            drawTriangle(vertices[0], vertices[index], vertices[index + 1]);
+            clipAndDrawTriangle(vertices[0], vertices[index],
+                                vertices[index + 1]);
         }
         break;
     case kGePrimRectangles:
