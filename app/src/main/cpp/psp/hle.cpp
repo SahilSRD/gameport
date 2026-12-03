@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "psp/nid.h"
+#include "psp/api_common.h"
 
 namespace gameport {
 namespace psp {
@@ -155,9 +156,22 @@ bool HleModule::call(u32 index, Cpu &cpu) {
                               cpu.reg(kArgumentRegisters[argument]));
                 line += buffer;
             }
-            char buffer[32];
-            std::snprintf(buffer, sizeof(buffer), "  (pc 0x%08X)", cpu.pc());
+            char buffer[96];
+            std::snprintf(buffer, sizeof(buffer), "  (pc 0x%08X", cpu.pc());
             line += buffer;
+            // The thread the call came from, so that a call made by the
+            // loader can be told apart from the same call made by the
+            // sound thread.
+            if (context_.currentThread != nullptr &&
+                context_.currentThread->name != 0 &&
+                context_.memory != nullptr) {
+                std::snprintf(buffer, sizeof(buffer), " \"%s\"",
+                              readPspString(*context_.memory,
+                                            context_.currentThread->name, 32)
+                                  .c_str());
+                line += buffer;
+            }
+            line += ")";
             context_.platform->log(line);
         }
     }
@@ -227,22 +241,85 @@ u32 HleContext::allocateStack(u32 size) {
     return top;
 }
 
-u32 HleContext::allocateMemory(u32 size) {
-    if (size == 0) {
+u32 HleContext::allocateMemory(u32 size, u32 alignment) {
+    if (size == 0 || heapSize == 0) {
         return 0;
     }
-    const u32 base = heapBase + heapUsed;
-    const u32 aligned = (base + 15) & ~15u;
-    const u32 used = aligned - heapBase + ((size + 15) & ~15u);
-    if (used > heapSize) {
+    if (alignment < 16) {
+        alignment = 16;
+    }
+    if ((alignment & (alignment - 1)) != 0) {
         return 0;
     }
-    heapUsed = used;
-    allocatedBytes += size;
-    if (memory != nullptr) {
-        memory->fill(aligned, 0, size);
+    if (heapFree.empty() && heapAllocations.empty()) {
+        heapFree.push_back({heapBase, heapSize});
     }
-    return aligned;
+    const u32 rounded = (size + 15) & ~15u;
+    for (size_t index = 0; index < heapFree.size(); ++index) {
+        HeapBlock &block = heapFree[index];
+        const u32 start = (block.address + alignment - 1) & ~(alignment - 1);
+        const u32 skip = start - block.address;
+        if (block.size < skip || block.size - skip < rounded) {
+            continue;
+        }
+        const u32 total = skip + rounded;
+        HeapAllocation allocation;
+        allocation.base = block.address;
+        allocation.size = total;
+        heapAllocations[start] = allocation;
+        if (block.size > total) {
+            block.address += total;
+            block.size -= total;
+        } else {
+            heapFree.erase(heapFree.begin() + index);
+        }
+        heapUsed += total;
+        allocatedBytes += size;
+        if (memory != nullptr) {
+            memory->fill(start, 0, size);
+        }
+        return start;
+    }
+    return 0;
+}
+
+bool HleContext::freeMemory(u32 address) {
+    const std::map<u32, HeapAllocation>::iterator found =
+        heapAllocations.find(address);
+    if (found == heapAllocations.end()) {
+        return false;
+    }
+    HeapBlock released;
+    released.address = found->second.base;
+    released.size = found->second.size;
+    if (heapUsed >= released.size) {
+        heapUsed -= released.size;
+    } else {
+        heapUsed = 0;
+    }
+    heapAllocations.erase(found);
+
+    // Put the block back in address order and merge it with the free
+    // blocks it now touches, so that a pool that is deleted leaves the heap
+    // as one piece again.
+    size_t index = 0;
+    while (index < heapFree.size() && heapFree[index].address < released.address) {
+        ++index;
+    }
+    heapFree.insert(heapFree.begin() + static_cast<std::ptrdiff_t>(index), released);
+    if (index + 1 < heapFree.size() &&
+        heapFree[index].address + heapFree[index].size ==
+            heapFree[index + 1].address) {
+        heapFree[index].size += heapFree[index + 1].size;
+        heapFree.erase(heapFree.begin() + static_cast<std::ptrdiff_t>(index) + 1);
+    }
+    if (index > 0 &&
+        heapFree[index - 1].address + heapFree[index - 1].size ==
+            heapFree[index].address) {
+        heapFree[index - 1].size += heapFree[index].size;
+        heapFree.erase(heapFree.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+    return true;
 }
 
 bool HleContext::scheduleNext(bool preempt) {

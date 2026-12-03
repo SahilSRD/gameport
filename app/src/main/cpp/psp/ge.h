@@ -116,6 +116,12 @@ class GeContext {
     u32 displayFramebufferStride() const { return displayStride_; }
     u32 displayFramebufferFormat() const { return displayFormat_; }
 
+    // The buffer the engine's own FRAMEBUFPTR command points at, which is
+    // where the draws actually land.
+    u32 renderFramebuffer() const { return framebufferAddress_; }
+    u32 renderFramebufferStride() const { return framebufferWidth_; }
+    u32 renderFramebufferFormat() const { return framebufferFormat_; }
+
     // The size of the display in pixels, as the game set it with
     // sceDisplaySetMode.
     void setDisplaySize(u32 width, u32 height);

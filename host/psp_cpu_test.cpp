@@ -28,6 +28,7 @@
 
 #include "psp/cpu.h"
 #include "psp/elf.h"
+#include "psp/api_common.h"
 #include "psp/hle.h"
 #include "psp/memory.h"
 #include "psp/module.h"
@@ -121,6 +122,8 @@ class HostPlatform : public HlePlatform {
         std::printf("file: open(\"%s\") -> %d\n", path.c_str(),
                     static_cast<int>(handles_.size()));
         handles_.push_back(file);
+        names_.push_back(path);
+        readBytes_.push_back(0);
         return static_cast<int>(handles_.size()) - 1;
     }
 
@@ -138,7 +141,11 @@ class HostPlatform : public HlePlatform {
             handles_[fd] == nullptr) {
             return 0x80020005;
         }
-        return static_cast<s32>(std::fread(buffer, 1, size, handles_[fd]));
+        const s32 got = static_cast<s32>(std::fread(buffer, 1, size, handles_[fd]));
+        if (fd < static_cast<int>(readBytes_.size()) && got > 0) {
+            readBytes_[fd] += static_cast<u64>(got);
+        }
+        return got;
     }
 
     s32 write(int fd, const void *buffer, u32 size) override {
@@ -227,8 +234,12 @@ class HostPlatform : public HlePlatform {
         const std::string host = translate(path);
         DIR *directory = opendir(host.c_str());
         if (directory == nullptr) {
+            std::printf("file: dopen(\"%s\") failed (%s)\n", path.c_str(),
+                        host.c_str());
             return -1;
         }
+        std::printf("file: dopen(\"%s\") -> ok (%s)\n", path.c_str(),
+                    host.c_str());
         directories_.push_back(directory);
         return static_cast<int>(directories_.size()) - 1;
     }
@@ -243,6 +254,7 @@ class HostPlatform : public HlePlatform {
         }
         std::memset(entry, 0, sizeof(*entry));
         std::strncpy(entry->name, item->d_name, sizeof(entry->name) - 1);
+        std::printf("file: dread -> \"%s\"\n", entry->name);
         return 0;
     }
 
@@ -266,6 +278,30 @@ class HostPlatform : public HlePlatform {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
         return static_cast<u32>(
             std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+    }
+
+    // Reports how much of every file the guest has read, which is how the
+    // streaming of the game's data files is followed.
+    void reportFiles() const {
+        for (size_t fd = 0; fd < handles_.size(); ++fd) {
+            const char *name =
+                fd < names_.size() ? names_[fd].c_str() : "<unnamed>";
+            const unsigned long long read =
+                fd < readBytes_.size()
+                    ? static_cast<unsigned long long>(readBytes_[fd])
+                    : 0ull;
+            long position = -1;
+            long size = -1;
+            if (handles_[fd] != nullptr) {
+                position = std::ftell(handles_[fd]);
+                struct stat info;
+                if (::fstat(fileno(handles_[fd]), &info) == 0) {
+                    size = static_cast<long>(info.st_size);
+                }
+            }
+            std::printf("file %zu  %-56s read %llu  position %ld  size %ld\n",
+                        fd, name, read, position, size);
+        }
     }
 
   private:
@@ -292,6 +328,8 @@ class HostPlatform : public HlePlatform {
 
     std::string root_;
     std::vector<std::FILE *> handles_;
+    std::vector<std::string> names_;
+    std::vector<u64> readBytes_;
     std::vector<DIR *> directories_;
 };
 
@@ -329,6 +367,15 @@ int main(int argc, char **argv) {
                 module.baseAddress, module.entryPoint);
     std::printf("import stubs patched: %u of %u\n", patched,
                 module.totalImportedSymbols());
+    // GAMEPORT_DUMP_IMPORTS lists every import with the index the syscall
+    // trap carries, so that a trap seen in a trace can be named.
+    if (std::getenv("GAMEPORT_DUMP_IMPORTS") != nullptr) {
+        for (u32 index = 0; index < module.importStubs.size(); ++index) {
+            std::printf("import %3u  0x%08X  %08X  %s\n", index,
+                        module.importStubs[index], module.importNids[index],
+                        gameport::psp::nidName(module.importNids[index]));
+        }
+    }
     std::printf("\n");
 
     // Setting GAMEPORT_DUMP_IMAGE to a file name writes the loaded user
@@ -354,8 +401,8 @@ int main(int argc, char **argv) {
     context.ge = &ge;
     // The heap and the stacks live in the kernel's RAM, above the scratch
     // pad.
-    context.heapBase = 0x00200000;
-    context.heapSize = 0x00200000;
+    context.heapBase = 0x08D00000;
+    context.heapSize = 0x01300000;
     context.stackTop = 0x00800000;
     context.stackLimit = 0x00400000;
     context.traceCalls = true;
@@ -394,6 +441,75 @@ int main(int argc, char **argv) {
             std::fprintf(traceFile, "%08X %08X\n", pc, instruction);
         }
     });
+
+    // GAMEPORT_PC_HIT="0x08C0D97C:20" prints the registers every time the
+    // guest reaches one address (a comma separated list is accepted), which
+    // shows where a pointer that is later used came from.
+    struct PcHit {
+        u32 address;
+        int limit;
+        int seen;
+    };
+    std::vector<PcHit> pcHits;
+    if (const char *spec = std::getenv("GAMEPORT_PC_HIT")) {
+        std::string text(spec);
+        size_t start = 0;
+        while (start < text.size()) {
+            const size_t comma = text.find(',', start);
+            const std::string item = text.substr(
+                start, comma == std::string::npos ? std::string::npos
+                                                  : comma - start);
+            unsigned long address = 0;
+            int limit = 4;
+            std::sscanf(item.c_str(), "%lx:%d", &address, &limit);
+            if (address != 0) {
+                pcHits.push_back({static_cast<u32>(address), limit, 0});
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
+    }
+    if (!pcHits.empty()) {
+        cpu.setTraceCallback([&history, traceFile, &pcHits,
+                              &cpu](u32 pc, u32 instruction) {
+            if (history.size() == kHistory) {
+                history.erase(history.begin());
+            }
+            history.push_back({pc, instruction});
+            if (traceFile != nullptr) {
+                std::fprintf(traceFile, "%08X %08X\n", pc, instruction);
+            }
+            for (PcHit &hit : pcHits) {
+                if (hit.address != pc || hit.seen >= hit.limit) {
+                    continue;
+                }
+                ++hit.seen;
+                std::printf(
+                    "hit: 0x%08X #%d sp=0x%08X ra=0x%08X a0=0x%08X "
+                    "a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X s1=0x%08X "
+                    "s2=0x%08X s3=0x%08X v0=0x%08X\n",
+                    pc, hit.seen,
+                    cpu.reg(gameport::psp::kRegSp),
+                    cpu.reg(gameport::psp::kRegRa),
+                    cpu.reg(gameport::psp::kRegA0),
+                    cpu.reg(gameport::psp::kRegA1),
+                    cpu.reg(gameport::psp::kRegA2),
+                    cpu.reg(gameport::psp::kRegA3),
+                    cpu.reg(gameport::psp::kRegS0),
+                    cpu.reg(gameport::psp::kRegS1),
+                    cpu.reg(gameport::psp::kRegS2),
+                    cpu.reg(gameport::psp::kRegS3),
+                    cpu.reg(gameport::psp::kRegV0));
+                const std::vector<u32> &calls = cpu.callStack();
+                const size_t first = calls.size() > 8 ? calls.size() - 8 : 0;
+                for (size_t index = first; index < calls.size(); ++index) {
+                    std::printf("hit:   from 0x%08X\n", calls[index]);
+                }
+            }
+        });
+    }
 
     // GAMEPORT_WATCHDOG makes the test report where the guest is when it
     // has not moved for a while, which shows a call that never returns.
@@ -463,12 +579,29 @@ int main(int argc, char **argv) {
     }
     if (watchRange || watchWrite) {
         memory.setWriteObserver([&watchStart, watchEnd, watchRange, watchWrite,
-                                 watchWriteValue, &cpu](u32 address, u32 value,
-                                                       u32 size) {
+                                 watchWriteValue, &cpu,
+                                 &context](u32 address, u32 value,
+                                           u32 size) {
             if (watchRange && address >= watchStart && address < watchEnd) {
                 std::printf(
-                    "watch: 0x%08X <- 0x%08X (%u bytes) from 0x%08X\n",
-                    address, value, size, cpu.pc() - 4);
+                    "watch: 0x%08X <- 0x%08X (%u bytes) from 0x%08X "
+                    "sp=0x%08X ra=0x%08X a0=0x%08X\n",
+                    address, value, size, cpu.pc() - 4,
+                    cpu.reg(gameport::psp::kRegSp),
+                    cpu.reg(gameport::psp::kRegRa),
+                    cpu.reg(gameport::psp::kRegA0));
+                // The first few writes also show the chain of calls that
+                // made them, so that the code that placed an object in
+                // the wrong part of the address space can be found.
+                static int traced = 0;
+                if (traced < 40) {
+                    ++traced;
+                    const std::vector<u32> &calls = cpu.callStack();
+                    const size_t first = calls.size() > 10 ? calls.size() - 10 : 0;
+                    for (size_t index = first; index < calls.size(); ++index) {
+                        std::printf("watch:   called from 0x%08X\n", calls[index]);
+                    }
+                }
             }
             if (watchWrite && value == watchWriteValue) {
                 std::printf(
@@ -573,6 +706,14 @@ int main(int argc, char **argv) {
     // out as a PPM file, so that the geometry engine's work can be looked
     // at.
     if (const char *path = std::getenv("GAMEPORT_DUMP_FRAMEBUFFER")) {
+        // The addresses say which buffer the picture was drawn into, and
+        // whether the game ever told the display where to look.
+        std::printf("display framebuffer 0x%08X stride %u format %u\n",
+                    ge.displayFramebuffer(), ge.displayFramebufferStride(),
+                    ge.displayFramebufferFormat());
+        std::printf("render framebuffer 0x%08X stride %u format %u\n",
+                    ge.renderFramebuffer(), ge.renderFramebufferStride(),
+                    ge.renderFramebufferFormat());
         const u32 width = ge.displayWidth();
         const u32 height = ge.displayHeight();
         std::vector<u8> pixels;
@@ -599,6 +740,91 @@ int main(int argc, char **argv) {
                     static_cast<unsigned long long>(ge.culledCount()));
         std::printf("geometry engine: %llu bright pixels\n",
                     static_cast<unsigned long long>(ge.brightPixelCount()));
+    }
+
+    // GAMEPORT_DUMP_FILES reports how much of every open file the guest
+    // has read, which shows whether the streaming has started.
+    if (std::getenv("GAMEPORT_DUMP_FILES") != nullptr) {
+        platform.reportFiles();
+    }
+
+    // GAMEPORT_DUMP_VRAM writes the whole 2 MiB of video memory out, so
+    // that the picture can be found even when the display points at a
+    // buffer the port has not learned about yet.
+    if (const char *path = std::getenv("GAMEPORT_DUMP_VRAM")) {
+        const u8 *bytes = memory.hostPointer(0x04000000);
+        std::FILE *out = std::fopen(path, "wb");
+        if (out != nullptr && bytes != nullptr) {
+            std::fwrite(bytes, 1, 0x200000, out);
+        }
+        if (out != nullptr) {
+            std::fclose(out);
+            std::printf("video memory written to %s\n", path);
+        }
+    }
+
+    if (std::getenv("GAMEPORT_THREADS") != nullptr) {
+        // Where every thread is and what it waits on, which is how a guest
+        // that has stopped making progress is diagnosed: a thread that
+        // waits for a flag no one will ever set never runs again.
+        std::printf("threads:\n");
+        for (const auto &thread : context.threads) {
+            static const char *const kStates[] = {"created", "runnable",
+                                                  "sleeping", "waiting",
+                                                  "terminated"};
+            const char *state = thread->state < 5 ? kStates[thread->state] : "?";
+            std::printf("  id %-3u prio %-2u %-10s pc=0x%08X", thread->id,
+                        thread->priority, state,
+                        thread->hasState ? thread->cpuState.pc : 0);
+            if (thread->state == gameport::psp::HleThread::kSleeping) {
+                std::printf(" wake=%llu",
+                            static_cast<unsigned long long>(thread->wakeTime));
+            }
+            if (thread->waitingOnEventFlag) {
+                std::printf(" on-event-flag");
+            }
+            if (thread->name != 0 && context.memory != nullptr) {
+                std::printf(" \"%s\"",
+                            gameport::psp::readPspString(*context.memory,
+                                                         thread->name, 32)
+                                .c_str());
+            }
+            std::printf("\n");
+            if (thread->hasState && thread->state != gameport::psp::HleThread::kTerminated) {
+                // The return address chain, so that a thread parked in a
+                // wait helper can be traced back to the engine code that
+                // asked for the wait.
+                const u32 ra = thread->cpuState.gpr[31];
+                const u32 sp = thread->cpuState.gpr[29];
+                std::printf("      ra=0x%08X sp=0x%08X", ra, sp);
+                if (context.memory != nullptr) {
+                    u32 shown = 0;
+                    for (u32 offset = 0; offset < 0x200 && shown < 8; offset += 4) {
+                        const u32 value = context.memory->read32(sp + offset);
+                        if (value >= 0x08804000u && value < 0x08E34000u) {
+                            std::printf(" [sp+0x%X]=0x%08X", offset, value);
+                            ++shown;
+                        }
+                    }
+                }
+                std::printf("\n");
+            }
+        }
+        std::printf("event flags:\n");
+        for (const auto &flag : context.eventFlags) {
+            std::printf("  id 0x%08X bits 0x%08X waiters %zu\n", flag.id,
+                        flag.bits, flag.waiting.size());
+            for (const auto &wait : flag.waiting) {
+                std::printf("    thread %u bits 0x%08X mode %u\n",
+                            wait.thread != nullptr ? wait.thread->id : 0,
+                            wait.bits, wait.mode);
+            }
+        }
+        std::printf("semaphores:\n");
+        for (const auto &semaphore : context.semaphores) {
+            std::printf("  id 0x%08X count %d waiters %zu\n", semaphore.id,
+                        semaphore.count, semaphore.waiting.size());
+        }
     }
 
     if (!cpu.valueWatchHits().empty()) {

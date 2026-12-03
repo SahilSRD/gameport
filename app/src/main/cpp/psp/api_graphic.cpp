@@ -33,18 +33,63 @@ constexpr u32 kGeListStalling = 3;
 constexpr u32 kGeListPaused = 4;
 
 // Whether the lists the game hands to the engine are written to the
-// log. The environment variable holds the number of lists to trace.
+// log. The environment variable holds the number of lists to trace, and
+// GAMEPORT_GE_TRACE_AFTER how many lists to let pass first, so that a
+// frame from the middle of the run can be looked at without paying for
+// the log of every frame before it.
 bool traceEnqueue() {
     static const int count = []() {
         const char *value = std::getenv("GAMEPORT_GE_TRACE");
         return value != nullptr ? std::atoi(value) : 0;
     }();
+    static const int after = []() {
+        const char *value = std::getenv("GAMEPORT_GE_TRACE_AFTER");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    static int enqueued = 0;
     static int traced = 0;
-    if (count <= 0 || traced >= count) {
+    const int index = enqueued++;
+    if (count <= 0 || traced >= count || index < after) {
         return false;
     }
     ++traced;
     return true;
+}
+
+// Writes one line per display list the game hands over: how many commands
+// the list ran, how many draws it made and how many pixels those draws
+// lit. GAMEPORT_GE_LISTS holds how many lines to write, so that a frame
+// in the middle of the run can be looked at without a log of every list
+// before it.
+void logListSummary(HleContext &context, u32 list, u32 stall) {
+    static const long limit = []() {
+        const char *value = std::getenv("GAMEPORT_GE_LISTS");
+        return value != nullptr ? std::atol(value) : 0L;
+    }();
+    static long written = 0;
+    if (limit <= 0 || written >= limit || context.ge == nullptr) {
+        return;
+    }
+    static u64 lastCommand = 0;
+    static u64 lastDraw = 0;
+    static u64 lastPixel = 0;
+    static u64 lastCulled = 0;
+    const u64 command = context.ge->commandCount();
+    const u64 draw = context.ge->drawCount();
+    const u64 pixel = context.ge->pixelCount();
+    const u64 culled = context.ge->culledCount();
+    std::printf("ge: list %ld 0x%08X stall 0x%08X commands %llu draws %llu "
+                "pixels %llu culled %llu\n",
+                written, list, stall,
+                static_cast<unsigned long long>(command - lastCommand),
+                static_cast<unsigned long long>(draw - lastDraw),
+                static_cast<unsigned long long>(pixel - lastPixel),
+                static_cast<unsigned long long>(culled - lastCulled));
+    lastCommand = command;
+    lastDraw = draw;
+    lastPixel = pixel;
+    lastCulled = culled;
+    ++written;
 }
 
 void apiDisplaySetMode(Cpu &cpu, HleContext &context) {
@@ -156,8 +201,12 @@ void apiGeListEnQueue(Cpu &cpu, HleContext &context) {
         // built can be looked at.
         std::printf("ge: enqueue list 0x%08X stall 0x%08X from pc 0x%08X\n",
                     list, stall, cpu.pc());
-        for (u32 address : cpu.callStack()) {
-            std::printf("ge:   called from 0x%08X\n", address);
+        // The most recent calls, so that the code that built the list can
+        // be found; the guest's stack itself is not walked here.
+        const std::vector<u32> &calls = cpu.callStack();
+        const size_t first = calls.size() > 8 ? calls.size() - 8 : 0;
+        for (size_t index = first; index < calls.size(); ++index) {
+            std::printf("ge:   called from 0x%08X\n", calls[index]);
         }
         const u8 *bytes = context.memory != nullptr
                              ? context.memory->hostPointer(list)
@@ -171,6 +220,7 @@ void apiGeListEnQueue(Cpu &cpu, HleContext &context) {
         }
     }
     const int id = context.ge->enqueueList(list, stall, callback, parameters);
+    logListSummary(context, list, stall);
     // The engine hands back the number of the list.
     returnValue(cpu, static_cast<s32>(kGeListIdMagic ^ static_cast<u32>(id)));
 }

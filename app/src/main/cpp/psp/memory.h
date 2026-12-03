@@ -10,7 +10,7 @@
 //   0x04000000 - 0x041FFFFF   VRAM                  (2 MiB)
 //   0x04200000, 0x04400000, 0x04600000 the VRAM's other mirrors
 //   0x44000000 - 0x447FFFFF   the same VRAM, uncached
-//   0x08000000 - 0x08FFFFFF   user RAM              (16 MiB)
+//   0x08000000 - 0x09FFFFFF   user RAM              (32 MiB)
 //   0x70000000 - 0x7000FFFF   IOP RAM               (64 KiB)
 //
 // The PSP's address space has two flag bits: bit 31 marks the kernel's
@@ -19,11 +19,11 @@
 // mapped as aliases:
 //
 //   0x40010000 - 0x4001FFFF   scratch pad, uncached
-//   0x48000000 - 0x48FFFFFF   user RAM, uncached
+//   0x48000000 - 0x49FFFFFF   user RAM, uncached
 //   0x80010000 - 0x8001FFFF   scratch pad, kernel
-//   0x88000000 - 0x88FFFFFF   user RAM, kernel
+//   0x88000000 - 0x89FFFFFF   user RAM, kernel
 //   0xC0010000 - 0xC001FFFF   scratch pad, kernel and uncached
-//   0xC8000000 - 0xC8FFFFFF   user RAM, kernel and uncached
+//   0xC8000000 - 0xC9FFFFFF   user RAM, kernel and uncached
 //
 // Reads and writes outside a mapped region are faults: the CPU core turns
 // them into a "memory access exception" instead of letting the host process
@@ -115,7 +115,10 @@ class Memory {
     static constexpr u32 kScratchPadKernelBase = 0x80010000;
     static constexpr u32 kScratchPadKernelUncachedBase = 0xC0010000;
     static constexpr u32 kUserBase = 0x08000000;
-    static constexpr u32 kUserSize = 0x01000000;
+    // The PSP's user partition is 32 MiB in the kernel's view; the game's
+    // module is loaded at 0x08804000 and the free memory above it is what
+    // the game's own allocator is built on.
+    static constexpr u32 kUserSize = 0x02000000;
     static constexpr u32 kUserUncachedBase = 0x48000000;
     static constexpr u32 kUserKernelBase = 0x88000000;
     static constexpr u32 kUserKernelUncachedBase = 0xC8000000;

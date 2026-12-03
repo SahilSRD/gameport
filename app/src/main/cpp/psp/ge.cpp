@@ -328,18 +328,25 @@ struct Color {
     float a = 0.0f;
 };
 
-// The number of the lists that were traced. The trace only covers the
-// first few lists, so that a long run does not drown in output.
+// The number of the lists that were traced, and the number that ran, so
+// that the trace only covers the first few lists and a frame from the
+// middle of the run can be picked with GAMEPORT_GE_TRACE_AFTER.
 int gTracedLists = 0;
+int gListIndex = 0;
 
 // Whether the commands should be printed as they run. The environment
-// variable holds the number of lists to trace.
+// variable holds the number of lists to trace, and
+// GAMEPORT_GE_TRACE_AFTER how many lists to let pass first.
 bool traceEnabled() {
     static const int count = []() {
         const char *value = std::getenv("GAMEPORT_GE_TRACE");
         return value != nullptr ? std::atoi(value) : 0;
     }();
-    return count > 0 && gTracedLists < count;
+    static const int after = []() {
+        const char *value = std::getenv("GAMEPORT_GE_TRACE_AFTER");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    return count > 0 && gTracedLists < count && gListIndex > after;
 }
 
 } // namespace
@@ -664,14 +671,18 @@ void GeListRunner::readVertex(u32 address, const Layout &layout, Vertex *vertex)
     switch (layout.textureType & 3) {
     case kGeVTypeTc8Bit: {
         const u8 *source = bytes + layout.textureOffset;
-        vertex->u = source[0] * (1.0f / 255.0f);
-        vertex->v = source[1] * (1.0f / 255.0f);
+        // The texture coordinates are unsigned fixed point: the engine
+        // writes 0x80 for one texture length in an eight bit coordinate
+        // and 0x8000 in a sixteen bit one, so the value is scaled by
+        // that, not by the largest value the field can hold.
+        vertex->u = source[0] * (1.0f / 128.0f);
+        vertex->v = source[1] * (1.0f / 128.0f);
         break;
     }
     case kGeVTypeTc16Bit: {
         const u8 *source = bytes + layout.textureOffset;
-        vertex->u = readLE16(source) * (1.0f / 65535.0f);
-        vertex->v = readLE16(source + 2) * (1.0f / 65535.0f);
+        vertex->u = readLE16(source) * (1.0f / 32768.0f);
+        vertex->v = readLE16(source + 2) * (1.0f / 32768.0f);
         break;
     }
     case kGeVTypeTcFloat: {
@@ -1486,10 +1497,19 @@ void GeListRunner::drawTriangle(const Vertex &a, const Vertex &b, const Vertex &
         }
     }
 
-    const int minX = static_cast<int>(std::floor(std::min(a.x, std::min(b.x, c.x))));
-    const int maxX = static_cast<int>(std::ceil(std::max(a.x, std::max(b.x, c.x))));
-    const int minY = static_cast<int>(std::floor(std::min(a.y, std::min(b.y, c.y))));
-    const int maxY = static_cast<int>(std::ceil(std::max(a.y, std::max(b.y, c.y))));
+    // The bounding box is clamped before it is turned into integers: a
+    // vertex of a strip that runs off the end of its buffer can hold a
+    // coordinate far beyond what an integer can take, and converting that
+    // is undefined. Anything this far out is off the screen anyway, and
+    // the scissor rectangle clips the box below.
+    const float limit = 1.0e6f;
+    auto clamp = [limit](float value) {
+        return value < -limit ? -limit : (value > limit ? limit : value);
+    };
+    const int minX = static_cast<int>(std::floor(clamp(std::min(a.x, std::min(b.x, c.x)))));
+    const int maxX = static_cast<int>(std::ceil(clamp(std::max(a.x, std::max(b.x, c.x)))));
+    const int minY = static_cast<int>(std::floor(clamp(std::min(a.y, std::min(b.y, c.y)))));
+    const int maxY = static_cast<int>(std::ceil(clamp(std::max(a.y, std::max(b.y, c.y)))));
     if (minX > maxX || minY > maxY) {
         return;
     }
@@ -1691,6 +1711,7 @@ void GeListRunner::draw(u32 primitive, u32 count) {
 
 void GeListRunner::run(u32 startPc, u32 stopPc, std::vector<u32> *stack,
                        bool *stalled) {
+    ++gListIndex;
     pc_ = startPc;
     stack_ = stack;
     *stalled = false;

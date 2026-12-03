@@ -338,11 +338,26 @@ struct HleContext {
     // True once the game has locked the volatile memory region.
     bool volatileMemoryLocked = false;
 
-    // The heap the memory APIs allocate from. The PSP's kernel heap lives
-    // at the start of the kernel RAM region.
+    // The heap the memory APIs allocate from. On the PSP this is the free
+    // part of the user partition, above the game's own module.
     u32 heapBase = 0;
     u32 heapSize = 0;
     u32 heapUsed = 0;
+
+    // The parts of the heap that are still free, in address order, and the
+    // blocks that have been handed out. The engine measures how much memory
+    // it can have by creating and deleting a fixed size pool of every size
+    // it tries, so the memory has to come back to the heap.
+    struct HeapBlock {
+        u32 address = 0;
+        u32 size = 0;
+    };
+    struct HeapAllocation {
+        u32 base = 0;
+        u32 size = 0;
+    };
+    std::vector<HeapBlock> heapFree;
+    std::map<u32, HeapAllocation> heapAllocations;
 
     // The thread stacks are carved out of the top of the kernel RAM.
     u32 stackTop = 0;
@@ -374,10 +389,14 @@ struct HleContext {
     // Carves a stack out of the kernel RAM for a new thread.
     u32 allocateStack(u32 size);
 
-    // Hands out a block of memory from the port's bump allocator. The
-    // memory comes back zeroed and aligned to sixteen bytes. Returns zero
+    // Hands out a block of memory from the port's heap. The memory comes
+    // back zeroed and aligned to the requested power of two. Returns zero
     // when the heap is exhausted.
-    u32 allocateMemory(u32 size);
+    u32 allocateMemory(u32 size, u32 alignment = 16);
+
+    // Gives a block back to the heap. Returns false when the address was
+    // not handed out by allocateMemory.
+    bool freeMemory(u32 address);
 
     // Puts the current thread to sleep for the given number of
     // milliseconds and hands the processor to another thread.

@@ -70,21 +70,25 @@ void apiMemset(Cpu &cpu, HleContext &context) {
 }
 
 void apiAllocPartitionMemory(Cpu &cpu, HleContext &context) {
+    // sceKernelAllocPartitionMemory(partition, name, type, size, align).
     const u32 partition = argument(cpu, 0);
     const u32 name = argument(cpu, 1);
-    const u32 size = argument(cpu, 2);
+    const u32 type = argument(cpu, 2);
+    const u32 size = argument(cpu, 3);
+    const u32 alignment = argument(cpu, 4);
     (void)partition;
     (void)name;
+    (void)type;
 
     if (context.memory == nullptr || size == 0) {
         returnValue(cpu, 0);
         return;
     }
 
-    // The port allocates from a simple bump allocator inside the kernel
-    // RAM region. The game's own allocator would sit on top of this, so
-    // the blocks only have to be unique and stable.
-    const u32 address = context.allocateMemory(size);
+    // The block comes out of the free part of the user partition, which is
+    // where the PSP hands the game its memory from. The engine builds its
+    // own allocator on top of this block.
+    const u32 address = context.allocateMemory(size, alignment);
     if (address == 0) {
         returnValue(cpu, kPspErrorNoMemory);
         return;
@@ -93,9 +97,13 @@ void apiAllocPartitionMemory(Cpu &cpu, HleContext &context) {
 }
 
 void apiFreePartitionMemory(Cpu &cpu, HleContext &context) {
-    (void)context;
     const u32 address = argument(cpu, 0);
-    returnValue(cpu, address == 0 ? kPspErrorInvalidArgument : kPspOk);
+    if (address == 0) {
+        returnValue(cpu, kPspErrorInvalidArgument);
+        return;
+    }
+    context.freeMemory(address);
+    returnValue(cpu, kPspOk);
 }
 
 void apiGetBlockHeadAddr(Cpu &cpu, HleContext &context) {
@@ -548,6 +556,26 @@ HleEventFlag *findEventFlag(HleContext &context, u32 id) {
     return nullptr;
 }
 
+// Prints one event flag operation, with the name of the thread that made
+// it, so that a thread left waiting for a flag that was never set can be
+// traced back to whoever was meant to set it.
+void traceEventFlag(HleContext &context, const char *what, u32 id, u32 bits,
+                    u32 mode, const HleEventFlag *flag) {
+    if (!context.traceCalls) {
+        return;
+    }
+    std::string name = "(none)";
+    if (context.currentThread != nullptr && context.currentThread->name != 0 &&
+        context.memory != nullptr) {
+        name = readPspString(*context.memory, context.currentThread->name, 32);
+    }
+    std::printf("evf: %-10s thread \"%s\" id 0x%08X bits 0x%08X mode 0x%02X "
+                "flag 0x%08X waiters %zu\n",
+                what, name.c_str(), id, bits, mode,
+                flag != nullptr ? flag->bits : 0u,
+                flag != nullptr ? flag->waiting.size() : 0u);
+}
+
 // True when the bits the thread asks for are present in the flag.
 bool eventFlagMatches(u32 current, u32 wanted, u32 mode) {
     if ((mode & kEventWaitOr) != 0) {
@@ -607,10 +635,12 @@ void waitEventFlag(Cpu &cpu, HleContext &context) {
     }
 
     if (eventFlagMatches(flag->bits, wanted, mode)) {
+        traceEventFlag(context, "wait-hit", id, wanted, mode, flag);
         eventFlagApply(context, *flag, wanted, mode, resultAddress);
         returnValue(cpu, kPspOk);
         return;
     }
+    traceEventFlag(context, "wait-block", id, wanted, mode, flag);
 
     if (!flag->waiting.empty() &&
         (flag->attr & kEventAttrWaitMultiple) == 0) {
@@ -657,6 +687,7 @@ void apiSetEventFlag(Cpu &cpu, HleContext &context) {
             continue;
         }
         flag.bits |= bits;
+        traceEventFlag(context, "set", id, bits, 0, &flag);
         // Every thread whose pattern is now present wakes up.
         for (size_t i = 0; i < flag.waiting.size();) {
             HleEventFlag::Wait &wait = flag.waiting[i];
@@ -686,7 +717,12 @@ void apiClearEventFlag(Cpu &cpu, HleContext &context) {
     const u32 bits = argument(cpu, 1);
     for (HleEventFlag &flag : context.eventFlags) {
         if (flag.id == id) {
-            flag.bits &= ~bits;
+            // The firmware keeps the pattern bits the caller names and
+            // drops everything else: the argument is a mask, not a set of
+            // bits to remove. A mask of zero therefore clears the whole
+            // pattern, which is how the engine acknowledges a wake up.
+            flag.bits &= bits;
+            traceEventFlag(context, "clear", id, bits, 0, &flag);
             break;
         }
     }
@@ -945,6 +981,9 @@ void apiDeleteFpl(Cpu &cpu, HleContext &context) {
     const u32 id = argument(cpu, 0);
     for (size_t i = 0; i < context.fpls.size(); ++i) {
         if (context.fpls[i].id == id) {
+            // The pool's blocks are one allocation, so the whole area goes
+            // back to the heap. The engine deletes its probe pools here.
+            context.freeMemory(context.fpls[i].address);
             context.fpls.erase(context.fpls.begin() + i);
             break;
         }

@@ -64,10 +64,12 @@ bool GameRuntime::initialize(psp::HlePlatform *platform, const std::vector<uint8
     context_.memory = &memory_;
     context_.platform = platform;
     context_.ge = &ge_;
-    // The heap and the thread stacks live in the kernel's RAM, above the
-    // scratch pad, the way the host test lays them out.
-    context_.heapBase = 0x00200000;
-    context_.heapSize = 0x00200000;
+    // The heap is the free part of the user partition, above the game's
+    // own module, and the thread stacks are carved out of the kernel RAM.
+    // The engine measures the largest block it can get here, so the heap
+    // has to be as large as the free user memory on a real PSP.
+    context_.heapBase = 0x08D00000;
+    context_.heapSize = 0x01300000;
     context_.stackTop = 0x00800000;
     context_.stackLimit = 0x00400000;
 
