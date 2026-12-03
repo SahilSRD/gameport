@@ -1114,13 +1114,15 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
 
     // Clip to the visible display area so that off-screen geometry cannot
     // write into video memory outside the framebuffer. pixels_ may point to
-    // any row within VRAM (double buffering), so compute the absolute row.
+    // either of the two double-buffered scanout regions in VRAM, so the
+    // absolute row is pixels_row + y and the visible range is
+    // [pixels_row, pixels_row + displayHeight).
     u32 pixels_offset = static_cast<u32>(
         pixels_ - memory_.hostPointer(Memory::kVramBase));
     u32 pixels_row = pixels_offset / (stride_ * bytesPerPixel_);
     u32 absolute_row = pixels_row + static_cast<u32>(y);
     if (x < 0 || x >= static_cast<int>(owner_.displayWidth_) ||
-        absolute_row >= owner_.displayHeight_) {
+        absolute_row >= pixels_row + owner_.displayHeight_) {
         return;
     }
 

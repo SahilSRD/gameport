@@ -117,9 +117,6 @@ void apiDisplaySetFrameBuf(Cpu &cpu, HleContext &context) {
     (void)sync;
     if (context.ge != nullptr) {
         context.ge->setDisplayFramebuffer(address, stride, format);
-        // A new frame is starting: clear-mode strips drawn after scene
-        // content must not wipe the framebuffer.
-        context.ge->normalDrawnSinceLastClear_ = false;
     }
     returnValue(cpu, kPspOk);
 }
