@@ -1682,6 +1682,21 @@ void GeListRunner::drawTriangle(const Vertex &a, const Vertex &b, const Vertex &
     int right = maxX;
     int bottom = maxY;
     clipToScissor(&left, &top, &right, &bottom);
+    // Clip to the display area in addition to the scissor rectangle, so that
+    // geometry drawn with screen-space coordinates (e.g. from rectangles)
+    // cannot write outside the visible framebuffer.
+    if (left < 0) {
+        left = 0;
+    }
+    if (top < 0) {
+        top = 0;
+    }
+    if (right >= static_cast<int>(owner_.displayWidth_)) {
+        right = static_cast<int>(owner_.displayWidth_) - 1;
+    }
+    if (bottom >= static_cast<int>(owner_.displayHeight_)) {
+        bottom = static_cast<int>(owner_.displayHeight_) - 1;
+    }
     if (left > right || top > bottom) {
         return;
     }
