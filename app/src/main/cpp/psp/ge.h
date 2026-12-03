@@ -132,6 +132,13 @@ class GeContext {
     // the other. The buffer is resized to four bytes per pixel.
     void readDisplayFramebuffer(std::vector<u8> *out) const;
 
+    // Turns the pixel work of the rasteriser off. The display lists still
+    // run and the draws are still counted, which lets a long run reach
+    // the frames that matter without paying for the pixels of the frames
+    // before them.
+    void setRasterisationEnabled(bool enabled) { rasterise_ = enabled; }
+    bool rasterisationEnabled() const { return rasterise_; }
+
     // The number of commands and of primitives the engine has run.
     u64 commandCount() const { return commandCount_; }
     u64 drawCount() const { return drawCount_; }
@@ -287,6 +294,7 @@ class GeContext {
     u32 displayFramebuffer_ = 0;
     u32 displayStride_ = 0;
     u32 displayFormat_ = kGeFormat8888;
+    bool rasterise_ = true;
     u32 displayWidth_ = 480;
     u32 displayHeight_ = 272;
 

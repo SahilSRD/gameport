@@ -559,9 +559,9 @@ HleEventFlag *findEventFlag(HleContext &context, u32 id) {
 // Prints one event flag operation, with the name of the thread that made
 // it, so that a thread left waiting for a flag that was never set can be
 // traced back to whoever was meant to set it.
-void traceEventFlag(HleContext &context, const char *what, u32 id, u32 bits,
-                    u32 mode, const HleEventFlag *flag) {
-    if (!context.traceCalls) {
+void traceEventFlag(Cpu &cpu, HleContext &context, const char *what, u32 id,
+                    u32 bits, u32 mode, const HleEventFlag *flag) {
+    if (!context.traceCalls && !context.traceEvents) {
         return;
     }
     std::string name = "(none)";
@@ -570,10 +570,15 @@ void traceEventFlag(HleContext &context, const char *what, u32 id, u32 bits,
         name = readPspString(*context.memory, context.currentThread->name, 32);
     }
     std::printf("evf: %-10s thread \"%s\" id 0x%08X bits 0x%08X mode 0x%02X "
-                "flag 0x%08X waiters %zu\n",
+                "flag 0x%08X waiters %zu (pc 0x%08X)\n",
                 what, name.c_str(), id, bits, mode,
                 flag != nullptr ? flag->bits : 0u,
-                flag != nullptr ? flag->waiting.size() : 0u);
+                flag != nullptr ? flag->waiting.size() : 0u, cpu.pc());
+    // The guest call stack says which engine function made the call, since
+    // the pc is only the wrapper that the import stub returns to.
+    for (u32 frame : cpu.callStack()) {
+        std::printf("evf:   from 0x%08X\n", frame);
+    }
 }
 
 // True when the bits the thread asks for are present in the flag.
@@ -635,12 +640,12 @@ void waitEventFlag(Cpu &cpu, HleContext &context) {
     }
 
     if (eventFlagMatches(flag->bits, wanted, mode)) {
-        traceEventFlag(context, "wait-hit", id, wanted, mode, flag);
+        traceEventFlag(cpu, context, "wait-hit", id, wanted, mode, flag);
         eventFlagApply(context, *flag, wanted, mode, resultAddress);
         returnValue(cpu, kPspOk);
         return;
     }
-    traceEventFlag(context, "wait-block", id, wanted, mode, flag);
+    traceEventFlag(cpu, context, "wait-block", id, wanted, mode, flag);
 
     if (!flag->waiting.empty() &&
         (flag->attr & kEventAttrWaitMultiple) == 0) {
@@ -687,7 +692,7 @@ void apiSetEventFlag(Cpu &cpu, HleContext &context) {
             continue;
         }
         flag.bits |= bits;
-        traceEventFlag(context, "set", id, bits, 0, &flag);
+        traceEventFlag(cpu, context, "set", id, bits, 0, &flag);
         // Every thread whose pattern is now present wakes up.
         for (size_t i = 0; i < flag.waiting.size();) {
             HleEventFlag::Wait &wait = flag.waiting[i];
@@ -722,7 +727,7 @@ void apiClearEventFlag(Cpu &cpu, HleContext &context) {
             // bits to remove. A mask of zero therefore clears the whole
             // pattern, which is how the engine acknowledges a wake up.
             flag.bits &= bits;
-            traceEventFlag(context, "clear", id, bits, 0, &flag);
+            traceEventFlag(cpu, context, "clear", id, bits, 0, &flag);
             break;
         }
     }
@@ -778,6 +783,15 @@ void apiCreateEventFlag(Cpu &cpu, HleContext &context) {
     flag.attr = attr;
     flag.bits = initial;
     context.eventFlags.push_back(flag);
+    if (context.traceCalls || context.traceEvents) {
+        std::string name = "(none)";
+        if (context.memory != nullptr) {
+            name = readPspString(*context.memory, argument(cpu, 0), 32);
+        }
+        std::printf("evf: create     id 0x%08X attr 0x%08X pattern 0x%08X "
+                    "name \"%s\" (pc 0x%08X)\n",
+                    flag.id, attr, initial, name.c_str(), cpu.pc());
+    }
     returnValue(cpu, static_cast<s32>(flag.id));
 }
 

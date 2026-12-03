@@ -300,6 +300,11 @@ struct HleContext {
     // the Android build leaves it off.
     bool traceCalls = false;
 
+    // Writes only the event flag operations to the log, which is how a
+    // thread left waiting on a flag is traced back to whoever was meant to
+    // set it without paying for a log of every call.
+    bool traceEvents = false;
+
     // How many calls of each symbol are written to the log.
     u64 traceCallLimit = 4;
 

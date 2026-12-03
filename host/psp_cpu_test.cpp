@@ -399,6 +399,11 @@ int main(int argc, char **argv) {
     context.platform = &platform;
     gameport::psp::GeContext ge(memory);
     context.ge = &ge;
+    // GAMEPORT_NO_RASTER skips the pixel work of the rasteriser, so that a
+    // long run can reach a late frame in a reasonable time.
+    if (std::getenv("GAMEPORT_NO_RASTER") != nullptr) {
+        ge.setRasterisationEnabled(false);
+    }
     // The heap and the stacks live in the kernel's RAM, above the scratch
     // pad.
     context.heapBase = 0x08D00000;
@@ -406,6 +411,12 @@ int main(int argc, char **argv) {
     context.stackTop = 0x00800000;
     context.stackLimit = 0x00400000;
     context.traceCalls = true;
+    // GAMEPORT_TRACE_EVF writes only the event flag operations to the log,
+    // which is how a thread left waiting on a flag is traced back to
+    // whoever was meant to set it.
+    if (std::getenv("GAMEPORT_TRACE_EVF") != nullptr) {
+        context.traceEvents = true;
+    }
     // GAMEPORT_TRACE_CALLS sets how many calls of each symbol are
     // written to the log.
     if (const char *limit = std::getenv("GAMEPORT_TRACE_CALLS")) {

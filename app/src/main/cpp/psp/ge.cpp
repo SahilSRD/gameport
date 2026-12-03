@@ -445,14 +445,17 @@ void GeContext::readDisplayFramebuffer(std::vector<u8> *out) const {
 
     // The picture the display shows is the one the game pointed the
     // display at. Before the game sets that up, the engine's own render
-    // target is what it drew into, so that is used instead.
-    u32 address = displayFramebuffer_;
-    u32 stride = displayStride_;
-    u32 format = displayFormat_;
+    // target is what it drew into, so that is used instead. The game uses
+    // double buffering: it alternates the display between two buffers but
+    // renders into whichever buffer the GE framebuffer register points at,
+    // so prefer the render target when the two differ.
+    u32 address = framebufferAddress_ != 0 ? framebufferAddress_ : displayFramebuffer_;
+    u32 stride = framebufferAddress_ != 0 ? framebufferWidth_ : displayStride_;
+    u32 format = framebufferAddress_ != 0 ? framebufferFormat_ : displayFormat_;
     if (address == 0 || stride == 0) {
-        address = framebufferAddress_;
-        stride = framebufferWidth_;
-        format = framebufferFormat_;
+        address = displayFramebuffer_;
+        stride = displayStride_;
+        format = displayFormat_;
     }
     if (address == 0 || stride == 0) {
         return;
@@ -1527,6 +1530,13 @@ void GeListRunner::drawTriangle(const Vertex &a, const Vertex &b, const Vertex &
     }
 
     const float inverseArea = 1.0f / area;
+    if (!owner_.rasterise_) {
+        // The caller asked for the frames to be skipped, so the pixels the
+        // triangle covers are counted but not shaded.
+        owner_.pixelCount_ += static_cast<u64>(right - left + 1) *
+                              static_cast<u64>(bottom - top + 1);
+        return;
+    }
     for (int y = top; y <= bottom; ++y) {
         for (int x = left; x <= right; ++x) {
             const float px = static_cast<float>(x) + 0.5f;
