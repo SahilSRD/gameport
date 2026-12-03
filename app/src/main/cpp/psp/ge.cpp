@@ -1630,6 +1630,9 @@ void GeListRunner::drawTriangle(const Vertex &a, const Vertex &b, const Vertex &
     if (area == 0.0f) {
         return;
     }
+    if (area == 0.0f) {
+        return;
+    }
     // The engine throws away the triangles that face away from the
     // camera, but only when it draws triangles. Points, lines and
     // rectangles are always drawn, and so is everything drawn while
