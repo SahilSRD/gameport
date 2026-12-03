@@ -1112,6 +1112,18 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
         return;
     }
 
+    // Clip to the visible display area so that off-screen geometry cannot
+    // write into video memory outside the framebuffer. pixels_ may point to
+    // any row within VRAM (double buffering), so compute the absolute row.
+    u32 pixels_offset = static_cast<u32>(
+        pixels_ - memory_.hostPointer(Memory::kVramBase));
+    u32 pixels_row = pixels_offset / (stride_ * bytesPerPixel_);
+    u32 absolute_row = pixels_row + static_cast<u32>(y);
+    if (x < 0 || x >= static_cast<int>(owner_.displayWidth_) ||
+        absolute_row >= owner_.displayHeight_) {
+        return;
+    }
+
     // The alpha test.
     if (owner_.alphaTestEnabled_) {
         // Bits 0 to 2 hold the comparison, bits 8 to 15 the value it is
@@ -1141,6 +1153,20 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
     u32 destinationG = 0;
     u32 destinationB = 0;
     u32 destinationA = 255;
+
+    // Track normal-mode drawing so that clear-mode strips drawn afterwards
+    // do not wipe the scene content.
+    if (!owner_.clearModeOn()) {
+        owner_.normalDrawnSinceLastClear_ = true;
+    }
+
+    // Clear-mode strips drawn after normal-mode scene content must not wipe
+    // the framebuffer. If we've drawn in normal mode since the last clear,
+    // skip the clear (leave the pixel as-is).
+    if (owner_.clearModeOn() && owner_.normalDrawnSinceLastClear_) {
+        return;
+    }
+
     if (format_ == kGeFormat565) {
         const u16 value = readLE16(pixel);
         destinationR = ((value >> 11) & 0x1F) * 255 / 31;
@@ -1149,7 +1175,7 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
     } else if (format_ == kGeFormat5551) {
         const u16 value = readLE16(pixel);
         destinationR = ((value >> 11) & 0x1F) * 255 / 31;
-        destinationG = ((value >> 6) & 0x1F) * 255 / 31;
+        destinationG = ((value >> 6) & 0x1F) * 255 / 63;
         destinationB = ((value >> 1) & 0x1F) * 255 / 31;
         destinationA = (value & 1) != 0 ? 255 : 0;
     } else if (format_ == kGeFormat4444) {
@@ -1630,9 +1656,6 @@ void GeListRunner::drawTriangle(const Vertex &a, const Vertex &b, const Vertex &
     if (area == 0.0f) {
         return;
     }
-    if (area == 0.0f) {
-        return;
-    }
     // The engine throws away the triangles that face away from the
     // camera, but only when it draws triangles. Points, lines and
     // rectangles are always drawn, and so is everything drawn while
@@ -1763,6 +1786,11 @@ void GeListRunner::draw(u32 primitive, u32 count) {
     // lines and rectangles are always drawn, and so is everything that
     // is drawn while the engine is in its clear mode.
     drawPrimitive_ = primitive;
+    // Normal-mode drawing means scene content is being produced. Clear-mode
+    // strips drawn after this must not wipe the framebuffer.
+    if (owner_.clearMode_ == 0) {
+        owner_.normalDrawnSinceLastClear_ = true;
+    }
 
     // The vertices the draw reads.
     std::vector<Vertex> vertices;

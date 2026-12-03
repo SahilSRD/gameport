@@ -157,6 +157,11 @@ class GeContext {
     u64 culledCount() const { return culledCount_; }
     u64 brightPixelCount() const { return brightPixelCount_; }
 
+    // True when normal-mode drawing has happened since the last clear.
+    // Used to prevent clear-mode strips drawn after scene content from
+    // wiping the framebuffer.
+    bool normalDrawnSinceLastClear_ = false;
+
   private:
     struct Vertex {
         float x = 0.0f;
