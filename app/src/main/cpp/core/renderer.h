@@ -59,6 +59,23 @@ public:
     /** Logs the GL vendor / renderer / version of the active context. */
     void logContextInfo() const;
 
+    // --- Diagnostics (instrumentation only, no behaviour change) ---
+    enum class BlitRejectReason : uint8_t {
+        kNone = 0,
+        kZeroDimension = 1,
+        kNoTexture = 2,
+        kShortBuffer = 3,
+    };
+
+    uint64_t guestBlitAttempts() const { return guestBlitAttempts_; }
+    uint64_t guestBlitSuccess() const { return guestBlitSuccess_; }
+    uint64_t guestBlitRejected() const { return guestBlitRejected_; }
+    BlitRejectReason lastBlitReason() const { return lastBlitReason_; }
+    size_t lastPixelBytes() const { return lastPixelBytes_; }
+    size_t lastExpectedBytes() const { return lastExpectedBytes_; }
+    uint32_t lastGuestWidth() const { return lastGuestWidth_; }
+    uint32_t lastGuestHeight() const { return lastGuestHeight_; }
+
 private:
     bool createProgram();
     bool createBuffers();
@@ -91,6 +108,16 @@ private:
     int width_ = 0;
     int height_ = 0;
     float timeSeconds_ = 0.0f;
+
+    // Diagnostics
+    uint64_t guestBlitAttempts_ = 0;
+    uint64_t guestBlitSuccess_ = 0;
+    uint64_t guestBlitRejected_ = 0;
+    BlitRejectReason lastBlitReason_ = BlitRejectReason::kNone;
+    size_t lastPixelBytes_ = 0;
+    size_t lastExpectedBytes_ = 0;
+    uint32_t lastGuestWidth_ = 0;
+    uint32_t lastGuestHeight_ = 0;
 };
 
 } // namespace core

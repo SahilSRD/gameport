@@ -68,6 +68,17 @@ class GameRuntime {
     u32 displayWidth() const { return ge_.displayWidth(); }
     u32 displayHeight() const { return ge_.displayHeight(); }
 
+    // --- Diagnostics (instrumentation only) ---
+    u32 geDisplayWidth() const { return ge_.displayWidth(); }
+    u32 geDisplayHeight() const { return ge_.displayHeight(); }
+    u32 geDisplayStride() const { return ge_.displayFramebufferStride(); }
+    u64 geCommandCount() const { return ge_.commandCount(); }
+    u64 geDrawCount() const { return ge_.drawCount(); }
+    u32 lastNonBlackPixels() const { return ge_.lastNonBlackPixels(); }
+    u32 lastTotalPixels() const { return ge_.lastTotalPixels(); }
+    u32 displaySetFrameBufCalls() const { return ge_.displaySetFrameBufCalls(); }
+    u32 displaySetModeCalls() const { return ge_.displaySetModeCalls(); }
+
     /**
      * Copies the picture the game drew into an RGBA buffer, one row
      * after the other. The buffer is resized as needed.

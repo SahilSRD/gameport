@@ -212,13 +212,32 @@ void Renderer::resize(int width, int height) {
 
 void Renderer::setGuestFramebuffer(const std::vector<uint8_t> &pixels, uint32_t width,
                                    uint32_t height) {
-    if (width == 0 || height == 0 || guestTexture_ == 0) {
+    ++guestBlitAttempts_;
+    lastGuestWidth_ = width;
+    lastGuestHeight_ = height;
+    lastPixelBytes_ = pixels.size();
+    lastExpectedBytes_ = static_cast<size_t>(width) * height * 4;
+
+    if (width == 0 || height == 0) {
+        lastBlitReason_ = BlitRejectReason::kZeroDimension;
+        ++guestBlitRejected_;
+        return;
+    }
+    if (guestTexture_ == 0) {
+        lastBlitReason_ = BlitRejectReason::kNoTexture;
+        ++guestBlitRejected_;
         return;
     }
     const size_t expected = static_cast<size_t>(width) * height * 4;
     if (pixels.size() < expected) {
+        lastBlitReason_ = BlitRejectReason::kShortBuffer;
+        ++guestBlitRejected_;
         return;
     }
+
+    lastBlitReason_ = BlitRejectReason::kNone;
+    ++guestBlitSuccess_;
+
     guestPixels_ = pixels;
     guestWidth_ = width;
     guestHeight_ = height;

@@ -115,6 +115,7 @@ class GeContext {
     u32 displayFramebuffer() const { return displayFramebuffer_; }
     u32 displayFramebufferStride() const { return displayStride_; }
     u32 displayFramebufferFormat() const { return displayFormat_; }
+    u32 displaySetFrameBufCalls() const { return displaySetFrameBufCalls_; }
 
     // The buffer the engine's own FRAMEBUFPTR command points at, which is
     // where the draws actually land.
@@ -127,10 +128,17 @@ class GeContext {
     void setDisplaySize(u32 width, u32 height);
     u32 displayWidth() const { return displayWidth_; }
     u32 displayHeight() const { return displayHeight_; }
+    u32 displaySetModeCalls() const { return displaySetModeCalls_; }
 
     // Copies the display framebuffer into an RGBA buffer, one row after
     // the other. The buffer is resized to four bytes per pixel.
     void readDisplayFramebuffer(std::vector<u8> *out) const;
+
+    // Diagnostics from the most recent framebuffer read.
+    u32 lastNonBlackPixels() const { return lastNonBlackPixels_; }
+    u32 lastTotalPixels() const { return lastTotalPixels_; }
+    bool lastReadHadAddress() const { return lastReadHadAddress_; }
+    bool lastReadHadStride() const { return lastReadHadStride_; }
 
     // Turns the pixel work of the rasteriser off. The display lists still
     // run and the draws are still counted, which lets a long run reach
@@ -302,6 +310,13 @@ class GeContext {
     bool rasterise_ = true;
     u32 displayWidth_ = 480;
     u32 displayHeight_ = 272;
+
+    mutable u32 lastNonBlackPixels_ = 0;
+    mutable u32 lastTotalPixels_ = 0;
+    mutable bool lastReadHadAddress_ = false;
+    mutable bool lastReadHadStride_ = false;
+    mutable u32 displaySetFrameBufCalls_ = 0;
+    mutable u32 displaySetModeCalls_ = 0;
 
     Memory &memory_;
     u64 commandCount_ = 0;

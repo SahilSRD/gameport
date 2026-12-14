@@ -86,6 +86,32 @@ public:
      */
     const std::string &resolvedGameRoot() const;
 
+    // --- Diagnostics (instrumentation only, no behaviour change) ---
+    // Renderer blit counters
+    uint64_t guestBlitAttempts() const { return renderer_.guestBlitAttempts(); }
+    uint64_t guestBlitSuccess() const { return renderer_.guestBlitSuccess(); }
+    uint64_t guestBlitRejected() const { return renderer_.guestBlitRejected(); }
+    uint8_t lastBlitReason() const { return static_cast<uint8_t>(renderer_.lastBlitReason()); }
+    size_t lastPixelBytes() const { return renderer_.lastPixelBytes(); }
+    size_t lastExpectedBytes() const { return renderer_.lastExpectedBytes(); }
+    uint32_t lastGuestWidth() const { return renderer_.lastGuestWidth(); }
+    uint32_t lastGuestHeight() const { return renderer_.lastGuestHeight(); }
+
+    // GE display parameters (what the guest told the display)
+    uint32_t displayWidth() const { return runtime_.geDisplayWidth(); }
+    uint32_t displayHeight() const { return runtime_.geDisplayHeight(); }
+    uint32_t displayStride() const { return runtime_.geDisplayStride(); }
+
+    // GE command/draw counters
+    uint64_t geCommandCount() const { return runtime_.geCommandCount(); }
+    uint64_t geDrawCount() const { return runtime_.geDrawCount(); }
+
+    // GE framebuffer readback and display setup counters
+    uint32_t lastNonBlackPixels() const { return runtime_.lastNonBlackPixels(); }
+    uint32_t lastTotalPixels() const { return runtime_.lastTotalPixels(); }
+    uint32_t displaySetFrameBufCalls() const { return runtime_.displaySetFrameBufCalls(); }
+    uint32_t displaySetModeCalls() const { return runtime_.displaySetModeCalls(); }
+
 private:
     Engine() = default;
 

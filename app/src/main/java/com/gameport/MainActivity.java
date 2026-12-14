@@ -178,7 +178,42 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
             if (nativeReady) {
                 // frameCount is available from native; fetch it once per second.
                 long frames = nativeFrameCount();
-                updateStatus("running\nframes: " + frames);
+                long geCmds = nativeGeCommands();
+                long blitAttempts = nativeBlitAttempts();
+                long blitSuccess = nativeBlitSuccess();
+                long blitRejected = nativeBlitRejected();
+                int blitReason = nativeBlitReason();
+                int guestW = nativeGuestWidth();
+                int guestH = nativeGuestHeight();
+                long pixelBytes = nativePixelBytes();
+                int dispW = nativeDisplayWidth();
+                int dispH = nativeDisplayHeight();
+                int dispStride = nativeDisplayStride();
+                int nonBlackPixels = nativeNonBlackPixels();
+                int totalPixels = nativeTotalPixels();
+                int setFramebufferCalls = nativeDisplaySetFramebufCalls();
+                int setModeCalls = nativeDisplaySetModeCalls();
+
+                String blitStatus = (blitRejected > 0) ? "an" : "ok";
+                String reasonStr;
+                switch (blitReason) {
+                    case 0: reasonStr = "none"; break;
+                    case 1: reasonStr = "zero-dim"; break;
+                    case 2: reasonStr = "no-tex"; break;
+                    case 3: reasonStr = "short-buffer"; break;
+                    default: reasonStr = "unk" + blitReason; break;
+                }
+                if (reasonStr.length() > 24) reasonStr = reasonStr.substring(0, 24);
+
+                String line1 = "running";
+                String line2 = "frames: " + frames + "  ge: " + geCmds;
+                String line3 = "blit: " + blitStatus + "  guest: " + guestW + "x" + guestH
+                        + " px:" + pixelBytes + "  disp: " + dispW + "x" + dispH
+                        + " stride:" + dispStride + "  why: " + reasonStr;
+                String line4 = "read: " + nonBlackPixels + "/" + totalPixels + " px"
+                        + "  setfb: " + setFramebufferCalls + "  setmode: " + setModeCalls;
+
+                updateStatus(line1 + "\n" + line2 + "\n" + line3 + "\n" + line4);
             } else {
                 String root = nativeGameRoot();
                 String error = nativeGameDataError();
@@ -258,6 +293,23 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private native String nativeGameRoot();
 
     private native long nativeFrameCount();
+
+    // Diagnostics (instrumentation only)
+    private native long nativeBlitAttempts();
+    private native long nativeBlitSuccess();
+    private native long nativeBlitRejected();
+    private native int nativeBlitReason();
+    private native int nativeGuestWidth();
+    private native int nativeGuestHeight();
+    private native long nativePixelBytes();
+    private native int nativeDisplayWidth();
+    private native int nativeDisplayHeight();
+    private native int nativeDisplayStride();
+    private native long nativeGeCommands();
+    private native int nativeNonBlackPixels();
+    private native int nativeTotalPixels();
+    private native int nativeDisplaySetFramebufCalls();
+    private native int nativeDisplaySetModeCalls();
 
     // ------------------------------------------------------------------ SAF Tree Picker & Import
 

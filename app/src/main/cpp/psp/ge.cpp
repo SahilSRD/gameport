@@ -425,14 +425,20 @@ void GeContext::setDisplayFramebuffer(u32 address, u32 stride, u32 format) {
     displayFramebuffer_ = address;
     displayStride_ = stride;
     displayFormat_ = format;
+    ++displaySetFrameBufCalls_;
 }
 
 void GeContext::setDisplaySize(u32 width, u32 height) {
     displayWidth_ = width;
     displayHeight_ = height;
+    ++displaySetModeCalls_;
 }
 
 void GeContext::readDisplayFramebuffer(std::vector<u8> *out) const {
+    lastNonBlackPixels_ = 0;
+    lastTotalPixels_ = 0;
+    lastReadHadAddress_ = false;
+    lastReadHadStride_ = false;
     if (out == nullptr) {
         return;
     }
@@ -466,7 +472,12 @@ void GeContext::readDisplayFramebuffer(std::vector<u8> *out) const {
         return;
     }
 
+    lastReadHadAddress_ = address != 0;
+    lastReadHadStride_ = stride != 0;
+    lastTotalPixels_ = width * height;
+
     const u32 bytesPerPixel = format < 3 ? 2 : 4;
+    u32 nonBlackPixels = 0;
     for (u32 y = 0; y < height; ++y) {
         const u8 *row = pixels + static_cast<size_t>(y) * stride * bytesPerPixel;
         u8 *destination = out->data() + static_cast<size_t>(y) * width * 4;
@@ -503,8 +514,13 @@ void GeContext::readDisplayFramebuffer(std::vector<u8> *out) const {
             destination[x * 4 + 1] = static_cast<u8>(g);
             destination[x * 4 + 2] = static_cast<u8>(b);
             destination[x * 4 + 3] = static_cast<u8>(a);
+            if (destination[x * 4 + 0] != 0 || destination[x * 4 + 1] != 0 ||
+                destination[x * 4 + 2] != 0) {
+                ++nonBlackPixels;
+            }
         }
     }
+    lastNonBlackPixels_ = nonBlackPixels;
 }
 
 // The part of the engine that reads the list and draws into the VRAM.
