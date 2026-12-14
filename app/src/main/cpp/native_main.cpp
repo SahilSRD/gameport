@@ -206,7 +206,8 @@ const std::string &Engine::lastGameDataError() const {
     return lastGameDataError_;
 }
 
-bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot) {
+bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot,
+                        const std::string &externalFilesDir) {
     if (initialized_) {
         return true;
     }
@@ -222,30 +223,8 @@ bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot)
         return false;
     }
 
-    // Resolve the game data root using the four-source priority order.
-    // writableRoot is the app's internal files dir (Context.getFilesDir()).
-    // We compute externalFilesDir as the parent of writableRoot + "/../files" -> no, 
-    // writableRoot is already the internal files dir. We need Context.getExternalFilesDir(null)
-    // which is passed separately from Java. For now, we derive it from the package name.
-    // Actually, the Java side should pass it. Let's use a heuristic: the external files dir
-    // is typically /sdcard/Android/data/<package>/files. We'll get the package from the
-    // writableRoot which is /data/user/0/<package>/files.
-    std::string externalFilesDir;
-    if (!writableRoot.empty()) {
-        // writableRoot = /data/user/0/com.gameport/files
-        // externalFilesDir = /sdcard/Android/data/com.gameport/files
-        size_t pos = writableRoot.find("/files");
-        if (pos != std::string::npos) {
-            std::string prefix = writableRoot.substr(0, pos);
-            // Extract package name: /data/user/0/com.gameport
-            size_t lastSlash = prefix.find_last_of('/');
-            if (lastSlash != std::string::npos) {
-                std::string package = prefix.substr(lastSlash + 1);
-                externalFilesDir = "/sdcard/Android/data/" + package + "/files";
-            }
-        }
-    }
-
+    // Resolve the game data root using the priority order.
+    // externalFilesDir is passed explicitly from Java (Context.getExternalFilesDir(null)).
     resolvedGameRoot_ = resolveGameRoot(manager, explicitGameRoot_, externalFilesDir);
 
     // Clear any previous error.

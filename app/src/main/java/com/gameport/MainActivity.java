@@ -18,9 +18,6 @@ import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -66,17 +63,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private boolean nativeReady;
     private long lastFrameNanos;
 
-    // SAF tree picker launcher.
-    private final ActivityResultLauncher<Intent> safTreePickerLauncher =
-            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
-                    result -> {
-                        if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
-                            Uri treeUri = result.getData().getData();
-                            if (treeUri != null) {
-                                persistAndImportSafTree(treeUri);
-                            }
-                        }
-                    });
+    private static final int REQUEST_PICK_GAME_TREE = 1001;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -104,7 +91,9 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         // The game files live in the app's assets or external storage; the files
         // the game writes go into the app's own directory.
-        nativeReady = nativeInit(getAssets(), getFilesDir().getAbsolutePath());
+        File extDir = getExternalFilesDir(null);
+        String extPath = (extDir != null) ? extDir.getAbsolutePath() : "";
+        nativeReady = nativeInit(getAssets(), getFilesDir().getAbsolutePath(), extPath);
         lastFrameNanos = 0L;
         Log.i(TAG, "EGL surface created (native initialised = " + nativeReady + ")");
 
@@ -172,7 +161,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     // ------------------------------------------------------------------ JNI
 
     private native boolean nativeInit(android.content.res.AssetManager assetManager,
-                                      String writableDir);
+                                      String writableDir, String externalFilesDir);
 
     private native void nativeResize(int width, int height);
 
@@ -200,7 +189,22 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         // Optionally restrict to a specific starting directory (e.g., Downloads).
         // intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, ...);
-        safTreePickerLauncher.launch(intent);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, REQUEST_PICK_GAME_TREE);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_PICK_GAME_TREE && resultCode == RESULT_OK && data != null) {
+            Uri treeUri = data.getData();
+            if (treeUri != null) {
+                // Needed so takePersistableUriPermission works with the returned data.
+                persistAndImportSafTree(treeUri);
+            }
+        }
     }
 
     /**

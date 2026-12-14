@@ -613,3 +613,85 @@ Reason: Local Gradle/Kotlin version incompatibility (Java 25 vs. Kotlin 1.8.22).
 
 ### Decryption Policy
 **No decryption code was added to the APK.** The app explicitly **rejects** encrypted modules (`~PSP` or `~SCE`) with a clear instruction to run `tools/decrypt_eboot.sh` offline. This is by design.
+
+---
+
+## Android Compile-Risk Fixes (2026-12-14)
+
+### Defect 1: `registerForActivityResult` on plain `Activity`
+**File**: `app/src/main/java/com/gameport/MainActivity.java`
+
+The class extends `android.app.Activity` (line 54) but called `registerForActivityResult` (lines 70–79), which is a method of `androidx.activity.ComponentActivity`. The imports at lines 21–22 pulled `androidx.activity.result.*`, but `androidx.activity:activity` was **not** a Gradle dependency. This would fail to compile.
+
+**Fix**: Replaced the Activity Result API with the classic `startActivityForResult` / `onActivityResult` pattern inside the existing plain `Activity`:
+- Deleted `safTreePickerLauncher` field and the two `androidx.activity.result.*` imports.
+- Deleted `androidx.core.content.FileProvider` import (confirmed unused via `grep`).
+- Added `private static final int REQUEST_PICK_GAME_TREE = 1001;`.
+- Changed `pickGameDataFolder()` to call `startActivityForResult(intent, REQUEST_PICK_GAME_TREE)` with `Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION` on the `ACTION_OPEN_DOCUMENT_TREE` intent.
+- Added `onActivityResult(int, int, @Nullable Intent)` override that calls `persistAndImportSafTree(treeUri)` when `requestCode == REQUEST_PICK_GAME_TREE && resultCode == RESULT_OK`.
+- **No new Gradle dependency**, **no theme change** (manifest still uses `@android:style/Theme.Material.NoActionBar.Fullscreen`).
+
+### Defect 2: Hardcoded `/sdcard/Android/data/<pkg>/files` path
+**Files**: `app/src/main/java/com/gameport/MainActivity.java`, `app/src/main/cpp/jni_bridge.cpp`, `app/src/main/cpp/native_main.h`, `app/src/main/cpp/native_main.cpp`
+
+`native_main.cpp:233–247` derived the external files directory by string surgery on the internal files dir (`/data/user/0/<pkg>/files` → `/sdcard/Android/data/<pkg>/files`). This breaks on multi-user devices, adoptable storage, and any non-canonical `/sdcard` mount.
+
+**Fix**: Pass the external files dir explicitly from Java through JNI:
+- `MainActivity.java:107` — `nativeInit` now receives a third argument: `getExternalFilesDir(null)?.absolutePath ?: ""`.
+- `MainActivity.java:163–165` — `nativeInit` declaration updated to `(AssetManager, String writableDir, String externalFilesDir)`.
+- `jni_bridge.cpp:31–55` — JNI signature changed to accept `jstring externalFilesDir`; converted with `GetStringUTFChars`/`ReleaseStringUTFChars` (NULL-safe → empty string).
+- `native_main.h:38` — `Engine::initialize` signature updated to take `const std::string &externalFilesDir`.
+- `native_main.cpp:209–249` — Deleted the entire string-surgery block (lines 233–247); `resolveGameRoot` now receives the passed `externalFilesDir` directly.
+- Verified: `grep -n "sdcard" app/src/main/cpp/native_main.cpp` returns only comment lines (no code).
+
+### Verification
+**Host build (only compile available locally):**
+```
+cmake -S host -B work/build-fix
+cmake --build work/build-fix -j
+work/build-fix/psp_loader_test work/derived/ifrit.dec.elf
+work/build-fix/psp_cpu_test work/derived/ifrit.dec.elf work/iso 20000000
+```
+
+**Loader test:**
+```
+ALL CHECKS PASS
+```
+
+**CPU test (20 M instructions):**
+```
+imported symbols without an implementation: 0 of 216
+memory faults: 0
+unhandled instructions: 0
+```
+
+**Java/C++ consistency checks:**
+```
+grep -n "registerForActivityResult\|androidx.activity" app/src/main/java/com/gameport/MainActivity.java
+→ clean: no androidx.activity
+
+grep -n "extends Activity" app/src/main/java/com/gameport/MainActivity.java
+→ 51:public class MainActivity extends Activity implements GLSurfaceView.Renderer
+
+grep -n "nativeInit" app/src/main/java/com/gameport/MainActivity.java app/src/main/cpp/jni_bridge.cpp app/src/main/cpp/native_main.h app/src/main/cpp/native_main.cpp
+→ All three signatures now match: 3 parameters (AssetManager, writableDir, externalFilesDir)
+
+grep -n "sdcard" app/src/main/cpp/native_main.cpp
+→ clean: no hardcoded sdcard (only comments)
+
+grep -n "onActivityResult\|REQUEST_PICK_GAME_TREE" app/src/main/java/com/gameport/MainActivity.java
+→ 66:    private static final int REQUEST_PICK_GAME_TREE = 1001;
+→ 195:        startActivityForResult(intent, REQUEST_PICK_GAME_TREE);
+→ 199:    protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data)
+→ 201:        if (requestCode == REQUEST_PICK_GAME_TREE && resultCode == RESULT_OK && data != null)
+```
+
+**javac syntax check:**
+```
+javac 25.0.5.1
+javac -d /tmp/gp_javac -proc:none app/src/main/java/com/gameport/MainActivity.java 2>&1 | head -30
+→ Expected "package android does not exist" errors (no android.jar); no syntax errors in the Java source itself.
+```
+
+### Honest Statement
+The Android sources remain **uncompiled locally** (no offline NDK/Android SDK Gradle configuration due to Java 25 vs. Kotlin 1.8.22 version incompatibility in this environment). CI is the first real compile.

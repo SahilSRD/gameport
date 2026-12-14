@@ -34,8 +34,11 @@ public:
      * @param manager the asset manager of the app, which holds the game files.
      * @param writableRoot the app's own directory, where the files the game
      *        writes are kept.
+     * @param externalFilesDir the app's external files directory (from
+     *        Context.getExternalFilesDir(null)), or empty if unavailable.
      */
-    bool initialize(AAssetManager *manager, const std::string &writableRoot);
+    bool initialize(AAssetManager *manager, const std::string &writableRoot,
+                    const std::string &externalFilesDir);
 
     /** Releases GL resources owned by the engine. */
     void shutdown();

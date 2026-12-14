@@ -29,7 +29,7 @@ constexpr const char *kLogTag = "gameport-jni";
 extern "C" {
 
 JNIEXPORT jboolean JNICALL Java_com_gameport_MainActivity_nativeInit(
-    JNIEnv *env, jobject /* thiz */, jobject assetManager, jstring writableDir) {
+    JNIEnv *env, jobject /* thiz */, jobject assetManager, jstring writableDir, jstring externalFilesDir) {
     if (assetManager == nullptr) {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag, "nativeInit: no asset manager");
         return JNI_FALSE;
@@ -49,7 +49,16 @@ JNIEXPORT jboolean JNICALL Java_com_gameport_MainActivity_nativeInit(
         }
     }
 
-    const bool ok = gameport::engine().initialize(manager, writableRoot);
+    std::string externalFilesRoot;
+    if (externalFilesDir != nullptr) {
+        const char *text = env->GetStringUTFChars(externalFilesDir, nullptr);
+        if (text != nullptr) {
+            externalFilesRoot = text;
+            env->ReleaseStringUTFChars(externalFilesDir, text);
+        }
+    }
+
+    const bool ok = gameport::engine().initialize(manager, writableRoot, externalFilesRoot);
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "nativeInit -> %s", ok ? "true" : "false");
     return ok ? JNI_TRUE : JNI_FALSE;
 }
