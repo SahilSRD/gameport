@@ -8,6 +8,7 @@ add_library(gameport SHARED
     core/renderer.cpp
     core/egl_context.cpp
     core/asset_loader.cpp
+    core/file_asset_loader.cpp
     core/game_runtime.cpp
     # The PSP itself. These are the same sources the host test builds, so
     # the game runs the same way on the phone as it does on the
@@ -24,6 +25,8 @@ add_library(gameport SHARED
     psp/api_io.cpp
     psp/api_graphic.cpp
     psp/api_audio.cpp
+    psp/audio_mixer.cpp
+    psp/audio_stream_loader.cpp
     psp/api_media.cpp
     psp/api_utility.cpp
 )
@@ -42,4 +45,5 @@ target_link_libraries(gameport
     EGL
     GLESv2
     jnigraphics
+    aaudio
 )

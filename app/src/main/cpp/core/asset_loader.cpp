@@ -23,6 +23,10 @@
 #include <cstring>
 #include <ctime>
 
+#if defined(__ANDROID__)
+#include <aaudio/AAudio.h>
+#endif
+
 namespace gameport {
 namespace core {
 
@@ -85,6 +89,19 @@ AssetLoader::~AssetLoader() {
         }
     }
     dirs_.clear();
+
+#if defined(__ANDROID__)
+    // Clean up AAudio stream and builder.
+    if (audioStream_ != nullptr) {
+        AAudioStream_requestStop(audioStream_);
+        AAudioStream_close(audioStream_);
+        audioStream_ = nullptr;
+    }
+    if (audioBuilder_ != nullptr) {
+        AAudioStreamBuilder_delete(audioBuilder_);
+        audioBuilder_ = nullptr;
+    }
+#endif
 }
 
 std::string AssetLoader::translate(const std::string &path) const {
@@ -383,6 +400,107 @@ bool AssetLoader::fileInfo(int fd, psp::u32 *startSector, psp::u64 *size) {
     const off_t length = AAsset_getLength(files_[fd]);
     *size = length > 0 ? static_cast<psp::u64>(length) : 0;
     return true;
+}
+
+void AssetLoader::ensureAudioStream(psp::u32 sampleRate) {
+#if defined(__ANDROID__)
+    if (audioStarted_ || audioFailed_) {
+        return;
+    }
+    aaudio_result_t result = AAudioStreamBuilder_create(&audioBuilder_);
+    if (result != AAUDIO_OK) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "audio: AAudioStreamBuilder_create failed: %s",
+                            AAudio_convertResultToText(result));
+        audioFailed_ = true;
+        return;
+    }
+    AAudioStreamBuilder_setFormat(audioBuilder_, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setChannelCount(audioBuilder_, 2); // stereo
+    AAudioStreamBuilder_setSampleRate(audioBuilder_, static_cast<int32_t>(sampleRate));
+    AAudioStreamBuilder_setDirection(audioBuilder_, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setPerformanceMode(audioBuilder_, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(audioBuilder_, AAUDIO_SHARING_MODE_SHARED);
+    // Set buffer capacity to ~4x a typical block (e.g., 4096 frames) to reduce
+    // underruns. The guest thread may block briefly on write; this is acceptable
+    // because the write timeout is bounded by the buffer's own duration.
+    AAudioStreamBuilder_setBufferCapacityInFrames(audioBuilder_, 16384);
+
+    result = AAudioStreamBuilder_openStream(audioBuilder_, &audioStream_);
+    if (result != AAUDIO_OK) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "audio: AAudioStreamBuilder_openStream failed: %s",
+                            AAudio_convertResultToText(result));
+        AAudioStreamBuilder_delete(audioBuilder_);
+        audioBuilder_ = nullptr;
+        audioFailed_ = true;
+        return;
+    }
+
+    result = AAudioStream_requestStart(audioStream_);
+    if (result != AAUDIO_OK) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "audio: AAudioStream_requestStart failed: %s",
+                            AAudio_convertResultToText(result));
+        AAudioStream_close(audioStream_);
+        audioStream_ = nullptr;
+        AAudioStreamBuilder_delete(audioBuilder_);
+        audioBuilder_ = nullptr;
+        audioFailed_ = true;
+        return;
+    }
+
+    audioRate_ = static_cast<int32_t>(sampleRate);
+    audioStarted_ = true;
+#endif
+}
+
+void AssetLoader::submitAudio(const psp::s16 *samples, psp::u32 frames, psp::u32 sampleRate) {
+#if defined(__ANDROID__)
+    if (samples == nullptr || frames == 0) {
+        return;
+    }
+    ensureAudioStream(sampleRate);
+    if (audioFailed_ || audioStream_ == nullptr) {
+        return;
+    }
+    // Sample rate mismatch after stream is open: log once and drop.
+    if (static_cast<int32_t>(sampleRate) != audioRate_) {
+        static bool rateWarned = false;
+        if (!rateWarned) {
+            __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                "audio: sample rate mismatch (stream=%d, submit=%u)",
+                                audioRate_, sampleRate);
+            rateWarned = true;
+        }
+        return;
+    }
+
+    aaudio_result_t result = AAudioStream_write(audioStream_, samples,
+                                                static_cast<int32_t>(frames), 0);
+    if (result > 0) {
+        // Partial write is normal; do not loop.
+        return;
+    }
+    if (result == AAUDIO_ERROR_WOULD_BLOCK || result == -AAUDIO_ERROR_WOULD_BLOCK) {
+        // Buffer full; skip this block. Never spin.
+        return;
+    }
+    // Any other negative result: log once and mark failed.
+    static bool writeWarned = false;
+    if (!writeWarned) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "audio: AAudioStream_write failed: %s",
+                            AAudio_convertResultToText(result));
+        writeWarned = true;
+    }
+    audioFailed_ = true;
+#else
+    // Host build: no-op (host platform writes to WAV file).
+    (void)samples;
+    (void)frames;
+    (void)sampleRate;
+#endif
 }
 
 } // namespace core

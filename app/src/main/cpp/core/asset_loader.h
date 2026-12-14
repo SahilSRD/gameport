@@ -49,7 +49,8 @@ public:
     bool readAsset(const std::string &assetPath, std::vector<uint8_t> *out);
 
     // psp::HlePlatform.
-    void log(const std::string &text) override;    int open(const std::string &path, psp::u32 flags, psp::u32 mode) override;
+    void log(const std::string &text) override;
+    int open(const std::string &path, psp::u32 flags, psp::u32 mode) override;
     int close(int fd) override;
     psp::s32 read(int fd, void *buffer, psp::u32 size) override;
     psp::s32 write(int fd, const void *buffer, psp::u32 size) override;
@@ -85,12 +86,24 @@ private:
     // Fills a PSP timestamp with the current time.
     static void fillTime(psp::IoDateTime *out);
 
+    // Lazily opens the AAudio output stream on the first submitAudio call.
+    void ensureAudioStream(psp::u32 sampleRate);
+
     AAssetManager *manager_;
     std::string root_;
     // The open files and directories. The index in the vector is the file
     // descriptor the guest sees, and a closed handle leaves a hole.
     std::vector<AAsset *> files_;
     std::vector<DirHandle> dirs_;
+
+#if defined(__ANDROID__)
+    // AAudio output stream for audio playback.
+    AAudioStreamBuilder *audioBuilder_ = nullptr;
+    AAudioStream *audioStream_ = nullptr;
+    bool audioStarted_ = false;
+    bool audioFailed_ = false;
+    int32_t audioRate_ = 0;
+#endif
 };
 
 } // namespace core

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/asset_loader.h"
+#include "core/file_asset_loader.h"
 #include "core/game_runtime.h"
 #include "core/renderer.h"
 
@@ -54,6 +55,28 @@ public:
     /** Human readable version string, e.g. "gameport 0.1.0 (native arm64)". */
     static const char *version();
 
+    /**
+     * Sets an explicit game data root directory (e.g., from a SAF picker
+     * import). This must be called before initialize() or after shutdown()
+     * before the next initialize(). If called after initialize(), it takes
+     * effect on the next initialize().
+     */
+    void setExplicitGameRoot(const std::string &path);
+
+    /**
+     * Returns true if a valid game data root has been found (either explicit
+     * or discovered). This can be called from Java to decide whether to show
+     * the SAF picker UI.
+     */
+    bool hasGameData() const;
+
+    /**
+     * Returns the last game data validation error message, or an empty string
+     * if no error occurred. This can be called from Java to show a precise
+     * reason to the user (e.g., "encrypted module", "missing subtree", etc.).
+     */
+    const std::string &lastGameDataError() const;
+
 private:
     Engine() = default;
 
@@ -61,6 +84,7 @@ private:
     // The file system is created in initialize(), because the asset
     // manager is only available then.
     std::unique_ptr<core::AssetLoader> assets_;
+    std::unique_ptr<core::FileAssetLoader> fileAssets_;
     core::GameRuntime runtime_;
     std::mutex inputMutex_;
 
@@ -75,6 +99,14 @@ private:
     // adjusted so that the guest uses about half of the frame's time and
     // the screen keeps up.
     uint64_t guestBudget_ = 250000;
+
+    // Explicit game root set from Java (SAF picker import), if any.
+    std::string explicitGameRoot_;
+    // The resolved game root that was actually used, for hasGameData().
+    std::string resolvedGameRoot_;
+
+    // Last game data validation error, for surfacing to the UI.
+    std::string lastGameDataError_;
 };
 
 /** Process-wide engine instance. */

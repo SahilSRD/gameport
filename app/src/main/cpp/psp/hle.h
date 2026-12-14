@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "psp/audio_mixer.h"
 #include "psp/cpu.h"
 #include "psp/ge.h"
 #include "psp/module.h"
@@ -149,6 +150,12 @@ class HlePlatform {
 
     // Writes a line to the log.
     virtual void log(const std::string &text) = 0;
+
+    // Hands a block of interleaved stereo PCM to the host's audio device.
+    // Called from the guest's audio thread. Must not block longer than the
+    // audio's own duration. `frames` is the number of stereo frames.
+    // `sampleRate` is the sample rate of the provided samples.
+    virtual void submitAudio(const s16 *samples, u32 frames, u32 sampleRate) {}
 
     // File system. Paths are PSP paths, for example "ms0:/USRDIR/...".
     virtual int open(const std::string &path, u32 flags, u32 mode) = 0;
@@ -329,8 +336,18 @@ struct HleContext {
     // __sceSasGetOutputmode.
     u32 sasOutputMode = 0;
 
+    // The sound core's grain size (samples per channel per voice), set by
+    // __sceSasInit.
+    u32 sasGrainSize = 0;
+
     // The sound channel the game pushes its samples into.
     HleAudioChannel audio;
+
+    // The PCM mixer for SasCore voices. Initialised on first audio init.
+    AudioMixer audioMixer;
+
+    // Whether the audio streams have been loaded.
+    bool audioStreamsLoaded = false;
 
     // How often the scheduler had to pick another thread. The host test
     // uses it to show how much of the run is spent switching threads.
@@ -426,6 +443,11 @@ struct HleContext {
 
     // Takes a thread off the waiting list of the event flag it waits on.
     void removeEventFlagWaiter(HleThread &thread);
+
+    // Wakes up any sleeping threads whose wakeTime has passed, without
+    // switching away from the current thread. Called periodically to advance
+    // virtual time when the current thread runs for a long slice.
+    void wakeExpiredThreads();
 };
 
 // One PSP API implementation.

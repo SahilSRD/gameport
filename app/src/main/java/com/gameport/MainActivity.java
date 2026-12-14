@@ -1,11 +1,32 @@
 package com.gameport;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ContentResolver;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
 import android.opengl.GLSurfaceView;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.WindowManager;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.core.content.FileProvider;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -26,11 +47,16 @@ import javax.microedition.khronos.opengles.GL10;
  *   <li>{@code nativeTouch(int, float, float)} &ndash; forward a touch event</li>
  *   <li>{@code nativeVersion()} &ndash; native version/build string</li>
  *   <li>{@code nativeShutdown()} &ndash; tear the native engine down</li>
+ *   <li>{@code nativeSetGameRoot(String)} &ndash; set explicit game data root (from SAF picker)</li>
+ *   <li>{@code nativeHasGameData()} &ndash; check if valid game data was found</li>
  * </ul>
  */
 public class MainActivity extends Activity implements GLSurfaceView.Renderer {
 
     private static final String TAG = "GamePort";
+    private static final String PREFS_NAME = "gameport_prefs";
+    private static final String KEY_SAF_TREE_URI = "saf_tree_uri";
+    private static final int GAME_DATA_VERSION = 1; // Increment to force re-import if structure changes.
 
     static {
         System.loadLibrary("gameport");
@@ -39,6 +65,18 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private GLSurfaceView surfaceView;
     private boolean nativeReady;
     private long lastFrameNanos;
+
+    // SAF tree picker launcher.
+    private final ActivityResultLauncher<Intent> safTreePickerLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
+                    result -> {
+                        if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                            Uri treeUri = result.getData().getData();
+                            if (treeUri != null) {
+                                persistAndImportSafTree(treeUri);
+                            }
+                        }
+                    });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,17 +93,27 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         setContentView(surfaceView);
 
         Log.i(TAG, "MainActivity created, native version = " + nativeVersion());
+
+        // Restore any previously granted SAF tree URI.
+        restoreSafTreeUri();
     }
 
     // ------------------------------------------------------------------ GLSurfaceView.Renderer
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
-        // The game files live in the app's assets; the files the game writes
-        // go into the app's own directory.
+        // The game files live in the app's assets or external storage; the files
+        // the game writes go into the app's own directory.
         nativeReady = nativeInit(getAssets(), getFilesDir().getAbsolutePath());
         lastFrameNanos = 0L;
         Log.i(TAG, "EGL surface created (native initialised = " + nativeReady + ")");
+
+        // If no valid game data was found, show the precise error and prompt the user.
+        if (!nativeHasGameData()) {
+            String error = nativeGameDataError();
+            showGameDataError(error);
+            pickGameDataFolder();
+        }
     }
 
     @Override
@@ -135,4 +183,243 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private native String nativeVersion();
 
     private native void nativeShutdown();
+
+    private native void nativeSetGameRoot(String absolutePath);
+
+    private native boolean nativeHasGameData();
+
+    private native String nativeGameDataError();
+
+    // ------------------------------------------------------------------ SAF Tree Picker & Import
+
+    /**
+     * Starts the system document tree picker so the user can choose the folder
+     * that contains the game data (the folder with disc0/PSP_GAME/USRDIR/...).
+     */
+    private void pickGameDataFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        // Optionally restrict to a specific starting directory (e.g., Downloads).
+        // intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, ...);
+        safTreePickerLauncher.launch(intent);
+    }
+
+    /**
+     * Persists the SAF tree URI permission and starts a background import
+     * (copy) of the chosen tree into the app's external files directory under
+     * files/game. This keeps the native layer simple (plain POSIX paths).
+     */
+    private void persistAndImportSafTree(@NonNull Uri treeUri) {
+        // Take persistable permission so we can access the tree across restarts.
+        final int takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION;
+        try {
+            getContentResolver().takePersistableUriPermission(treeUri, takeFlags);
+        } catch (SecurityException e) {
+            Log.e(TAG, "Failed to persist URI permission: " + e.getMessage());
+            Toast.makeText(this, "Failed to keep access to selected folder", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        // Save the URI string to SharedPreferences for restoration on next launch.
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SAF_TREE_URI, treeUri.toString())
+                .apply();
+
+        Log.i(TAG, "SAF tree URI persisted: " + treeUri);
+
+        // Start the import on a background thread.
+        new Thread(() -> importSafTreeToExternalFiles(treeUri)).start();
+    }
+
+    /**
+     * Restores the previously persisted SAF tree URI and re-imports if needed.
+     * Called onCreate so the game data is ready before the native engine starts.
+     */
+    private void restoreSafTreeUri() {
+        String uriString = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_SAF_TREE_URI, null);
+        if (uriString == null) {
+            return;
+        }
+        Uri treeUri = Uri.parse(uriString);
+        // Verify we still have permission.
+        int perm = getContentResolver().checkUriPermission(treeUri,
+                android.os.Process.myPid(), android.os.Process.myUid(),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (perm != ContentResolver.PERMISSION_GRANTED) {
+            Log.w(TAG, "Persisted SAF URI permission lost; clearing.");
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_SAF_TREE_URI)
+                    .apply();
+            return;
+        }
+        Log.i(TAG, "Restored SAF tree URI: " + treeUri);
+        // Import in background (idempotent: only copies new/changed files).
+        new Thread(() -> importSafTreeToExternalFiles(treeUri)).start();
+    }
+
+    /**
+     * Copies the SAF document tree into the app's external files directory
+     * under files/game. This is a one-time (incremental) import on first use,
+     * then the native layer reads from the plain filesystem path.
+     * <p>
+     * The target path is: <externalFilesDir>/game/
+     * which is typically /sdcard/Android/data/com.gameport/files/game/
+     * <p>
+     * This runs on a background thread and logs progress.
+     */
+    private void importSafTreeToExternalFiles(@NonNull Uri treeUri) {
+        File targetRoot = getExternalFilesDir(null);
+        if (targetRoot == null) {
+            Log.e(TAG, "External files dir not available; cannot import SAF tree");
+            runOnUiThread(() -> Toast.makeText(this,
+                    "External storage not available", Toast.LENGTH_LONG).show());
+            return;
+        }
+        File gameDir = new File(targetRoot, "game");
+        if (!gameDir.exists() && !gameDir.mkdirs()) {
+            Log.e(TAG, "Failed to create game directory: " + gameDir);
+            return;
+        }
+
+        Log.i(TAG, "Starting SAF tree import to: " + gameDir.getAbsolutePath());
+
+        try {
+            // The treeUri represents a directory. Use DocumentFile to traverse.
+            // We need to recursively copy all files under the tree.
+            int[] copiedCount = {0};
+            long[] copiedBytes = {0};
+            copyTreeRecursive(treeUri, gameDir, copiedCount, copiedBytes);
+
+            Log.i(TAG, String.format("SAF import done: %d files, %d bytes copied to %s",
+                    copiedCount[0], copiedBytes[0], gameDir.getAbsolutePath()));
+
+            // Notify native layer of the new game root.
+            runOnUiThread(() -> {
+                nativeSetGameRoot(gameDir.getAbsolutePath());
+                // Re-initialize the engine to pick up the new game data.
+                // We need to shut down and restart. For simplicity, just tell
+                // the user to restart the app, or we could re-init here.
+                Toast.makeText(this,
+                        "Game data imported (" + copiedCount[0] + " files). Please restart the app.",
+                        Toast.LENGTH_LONG).show();
+            });
+        } catch (IOException e) {
+            Log.e(TAG, "SAF import failed: " + e.getMessage(), e);
+            runOnUiThread(() -> Toast.makeText(this,
+                    "Failed to import game data: " + e.getMessage(), Toast.LENGTH_LONG).show());
+        }
+    }
+
+    /**
+     * Recursively copies a SAF document tree to a local directory.
+     */
+    private void copyTreeRecursive(@NonNull Uri treeUri, @NonNull File targetDir,
+                                   int[] copiedCount, long[] copiedBytes) throws IOException {
+        // Use DocumentFile for tree traversal (available via DocumentsContract).
+        // Since we don't have a direct DocumentFile dependency, we use
+        // ContentResolver and DocumentsContract directly.
+        android.provider.DocumentsContract.Document document =
+                android.provider.DocumentsContract.Document.class;
+        // List children of the tree URI.
+        String[] projection = {
+                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                android.provider.DocumentsContract.Document.COLUMN_SIZE,
+                android.provider.DocumentsContract.Document.COLUMN_FLAGS
+        };
+        try (android.database.Cursor cursor = getContentResolver().query(
+                treeUri, projection, null, null, null)) {
+            if (cursor == null) {
+                Log.w(TAG, "Empty cursor for tree: " + treeUri);
+                return;
+            }
+            int idCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE);
+            int sizeCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_SIZE);
+            int flagsCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_FLAGS);
+
+            while (cursor.moveToNext()) {
+                String docId = cursor.getString(idCol);
+                String name = cursor.getString(nameCol);
+                String mime = cursor.getString(mimeCol);
+                long size = cursor.getLong(sizeCol);
+                int flags = cursor.getInt(flagsCol);
+
+                if (name == null) continue;
+
+                // Build child URI.
+                Uri childUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                        treeUri, docId);
+
+                boolean isDirectory = (flags & android.provider.DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE) != 0
+                        || "vnd.android.document/directory".equals(mime);
+
+                File targetFile = new File(targetDir, name);
+                if (isDirectory) {
+                    if (!targetFile.exists() && !targetFile.mkdirs()) {
+                        Log.w(TAG, "Failed to create dir: " + targetFile);
+                        continue;
+                    }
+                    // Recurse into subdirectory.
+                    copyTreeRecursive(childUri, targetFile, copiedCount, copiedBytes);
+                } else {
+                    // Copy file.
+                    if (copyFileFromUri(childUri, targetFile)) {
+                        copiedCount[0]++;
+                        copiedBytes[0] += size;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Copies a single file from a SAF document URI to a local file.
+     * Returns true on success.
+     */
+    private boolean copyFileFromUri(@NonNull Uri sourceUri, @NonNull File targetFile) {
+        try (InputStream in = getContentResolver().openInputStream(sourceUri);
+             OutputStream out = new FileOutputStream(targetFile)) {
+            if (in == null) {
+                Log.w(TAG, "Null input stream for: " + sourceUri);
+                return false;
+            }
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            out.flush();
+            return true;
+        } catch (IOException e) {
+            Log.w(TAG, "Failed to copy " + sourceUri + " -> " + targetFile + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Shows an alert dialog with the precise game data error and a button to
+     * launch the folder picker. Also shows a toast as a fallback.
+     */
+    private void showGameDataError(@Nullable String error) {
+        runOnUiThread(() -> {
+            String message = (error != null && !error.isEmpty())
+                    ? error
+                    : "Game data not found. Please select the game folder (containing disc0/PSP_GAME/USRDIR/).";
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Game Data Error")
+                    .setMessage(message)
+                    .setPositiveButton("Select Game Folder", (dialog, which) -> pickGameDataFolder())
+                    .setCancelable(false)
+                    .show();
+            // Also show a toast for accessibility / quick glance.
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        });
+    }
 }

@@ -21,6 +21,8 @@ using gameport::psp::IoStat;
 using gameport::psp::s32;
 using gameport::psp::s64;
 using gameport::psp::s16;
+using gameport::psp::u8;
+using gameport::psp::u16;
 using gameport::psp::u32;
 using gameport::psp::u64;
 
@@ -236,6 +238,145 @@ u32 HostPlatform::ticks() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<u32>(
         std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+void HostPlatform::writeWavHeader() {
+    if (!wavFile_) return;
+    // RIFF header: 44 bytes
+    // ChunkSize = 36 + dataBytesWritten_
+    // ByteRate = sampleRate * numChannels * bitsPerSample / 8
+    u32 chunkSize = 36 + static_cast<u32>(dataBytesWritten_);
+    u32 byteRate = wavSampleRate_ * 2 * 16 / 8; // stereo, 16-bit
+
+    std::fseek(wavFile_, 0, SEEK_SET);
+    // ChunkID
+    std::fwrite("RIFF", 1, 4, wavFile_);
+    // ChunkSize (little-endian)
+    u8 chunkSizeBytes[4] = {
+        static_cast<u8>(chunkSize & 0xFF),
+        static_cast<u8>((chunkSize >> 8) & 0xFF),
+        static_cast<u8>((chunkSize >> 16) & 0xFF),
+        static_cast<u8>((chunkSize >> 24) & 0xFF)
+    };
+    std::fwrite(chunkSizeBytes, 1, 4, wavFile_);
+    // Format
+    std::fwrite("WAVE", 1, 4, wavFile_);
+    // Subchunk1ID
+    std::fwrite("fmt ", 1, 4, wavFile_);
+    // Subchunk1Size (16)
+    u8 subchunk1Size[4] = {16, 0, 0, 0};
+    std::fwrite(subchunk1Size, 1, 4, wavFile_);
+    // AudioFormat (1 = PCM)
+    u8 audioFormat[2] = {1, 0};
+    std::fwrite(audioFormat, 1, 2, wavFile_);
+    // NumChannels (2 = stereo)
+    u8 numChannels[2] = {2, 0};
+    std::fwrite(numChannels, 1, 2, wavFile_);
+    // SampleRate
+    u8 sampleRateBytes[4] = {
+        static_cast<u8>(wavSampleRate_ & 0xFF),
+        static_cast<u8>((wavSampleRate_ >> 8) & 0xFF),
+        static_cast<u8>((wavSampleRate_ >> 16) & 0xFF),
+        static_cast<u8>((wavSampleRate_ >> 24) & 0xFF)
+    };
+    std::fwrite(sampleRateBytes, 1, 4, wavFile_);
+    // ByteRate
+    u8 byteRateBytes[4] = {
+        static_cast<u8>(byteRate & 0xFF),
+        static_cast<u8>((byteRate >> 8) & 0xFF),
+        static_cast<u8>((byteRate >> 16) & 0xFF),
+        static_cast<u8>((byteRate >> 24) & 0xFF)
+    };
+    std::fwrite(byteRateBytes, 1, 4, wavFile_);
+    // BlockAlign (4 = 2 channels * 16 bits / 8)
+    u8 blockAlign[2] = {4, 0};
+    std::fwrite(blockAlign, 1, 2, wavFile_);
+    // BitsPerSample (16)
+    u8 bitsPerSample[2] = {16, 0};
+    std::fwrite(bitsPerSample, 1, 2, wavFile_);
+    // Subchunk2ID
+    std::fwrite("data", 1, 4, wavFile_);
+    // Subchunk2Size (dataBytesWritten_)
+    u8 dataSizeBytes[4] = {
+        static_cast<u8>(dataBytesWritten_ & 0xFF),
+        static_cast<u8>((dataBytesWritten_ >> 8) & 0xFF),
+        static_cast<u8>((dataBytesWritten_ >> 16) & 0xFF),
+        static_cast<u8>((dataBytesWritten_ >> 24) & 0xFF)
+    };
+    std::fwrite(dataSizeBytes, 1, 4, wavFile_);
+    std::fflush(wavFile_);
+}
+
+void HostPlatform::closeAudio() {
+    if (wavFile_) {
+        writeWavHeader();
+        std::fclose(wavFile_);
+        wavFile_ = nullptr;
+        char buf[128];
+        std::snprintf(buf, sizeof(buf),
+                      "audio: wrote work/audio_out.wav (%llu bytes, %u Hz stereo)",
+                      static_cast<unsigned long long>(44 + dataBytesWritten_), wavSampleRate_);
+        log(buf);
+    }
+}
+
+HostPlatform::~HostPlatform() {
+    closeAudio();
+    // Close any remaining file handles.
+    for (std::FILE *f : handles_) {
+        if (f) std::fclose(f);
+    }
+    for (void *d : directories_) {
+        if (d) closedir(static_cast<DIR *>(d));
+    }
+}
+
+void HostPlatform::submitAudio(const psp::s16 *samples, psp::u32 frames, psp::u32 sampleRate) {
+    if (wavFile_ == nullptr) {
+        // Lazy open on first submit.
+        wavFile_ = std::fopen("work/audio_out.wav", "wb");
+        if (wavFile_ == nullptr) {
+            log("audio: failed to open work/audio_out.wav for writing");
+            return;
+        }
+        wavSampleRate_ = sampleRate;
+        dataBytesWritten_ = 0;
+        // Write a placeholder RIFF header (44 bytes). We'll patch the sizes on close.
+        const char riffHeader[44] = {
+            'R', 'I', 'F', 'F', // ChunkID
+            0, 0, 0, 0,         // ChunkSize (placeholder)
+            'W', 'A', 'V', 'E', // Format
+            'f', 'm', 't', ' ', // Subchunk1ID
+            16, 0, 0, 0,        // Subchunk1Size (16 for PCM)
+            1, 0,               // AudioFormat (1 = PCM)
+            2, 0,               // NumChannels (stereo)
+            0, 0, 0, 0,         // SampleRate (placeholder)
+            0, 0, 0, 0,         // ByteRate (placeholder)
+            4, 0,               // BlockAlign (2 channels * 16 bits / 8)
+            16, 0,              // BitsPerSample
+            'd', 'a', 't', 'a', // Subchunk2ID
+            0, 0, 0, 0          // Subchunk2Size (placeholder)
+        };
+        std::fwrite(riffHeader, 1, 44, wavFile_);
+        headerWritten_ = true;
+    }
+
+    if (sampleRate != wavSampleRate_) {
+        if (!sampleRateWarned_) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf),
+                          "audio: sample rate mismatch (first=%u, now=%u), keeping first",
+                          wavSampleRate_, sampleRate);
+            log(buf);
+            sampleRateWarned_ = true;
+        }
+    }
+
+    if (samples && frames > 0) {
+        const size_t bytes = static_cast<size_t>(frames) * 4; // stereo s16 = 4 bytes/frame
+        std::fwrite(samples, 1, bytes, wavFile_);
+        dataBytesWritten_ += bytes;
+    }
 }
 
 } // namespace host

@@ -382,6 +382,293 @@ void apiDelaySysClockThread(Cpu &cpu, HleContext &context) {
     context.sleepCurrent((microseconds + 999) / 1000);
 }
 
+void apiDelayThreadCB(Cpu &cpu, HleContext &context) {
+    // sceKernelDelayThreadCB(delay). The same as sceKernelDelayThread but
+    // callbacks are processed while waiting. The port has no callback
+    // mechanism of its own, so this behaves identically to DelayThread.
+    const u32 delay = argument(cpu, 0);
+    returnValue(cpu, kPspOk);
+    context.sleepCurrent(delay);
+}
+
+// ---------------------------------------------------------------------------
+// Thread wait/suspend/resume/status
+// ---------------------------------------------------------------------------
+
+HleThread *findThread(HleContext &context, u32 id) {
+    for (const std::unique_ptr<HleThread> &thread : context.threads) {
+        if (thread->id == id) {
+            return thread.get();
+        }
+    }
+    return nullptr;
+}
+
+void apiWaitThreadEnd(Cpu &cpu, HleContext &context) {
+    // sceKernelWaitThreadEnd(thread, timeout).
+    const u32 threadId = argument(cpu, 0);
+    const u32 timeoutAddress = argument(cpu, 1);
+    (void)timeoutAddress;
+
+    HleThread *thread = findThread(context, threadId);
+    if (thread == nullptr) {
+        returnValue(cpu, kPspErrorInvalidHandle);
+        return;
+    }
+
+    if (thread->state == HleThread::kTerminated) {
+        returnValue(cpu, kPspOk);
+        return;
+    }
+
+    // The current thread waits for the target thread to finish.
+    if (context.currentThread != nullptr) {
+        context.currentThread->state = HleThread::kWaiting;
+        // Wake time: if timeout is 0xFFFFFFFF, wait forever.
+        u32 timeout = 0xFFFFFFFFu;
+        if (timeoutAddress != 0 && context.memory != nullptr &&
+            context.memory->mapped(timeoutAddress)) {
+            timeout = context.memory->read32(timeoutAddress);
+        }
+        context.currentThread->wakeTime =
+            timeout == 0xFFFFFFFFu ? UINT64_MAX
+            : context.clock + (static_cast<u64>(timeout) + 999) / 1000;
+    }
+    returnValue(cpu, kPspOk);
+    if (!context.scheduleNext()) {
+        cpu.halt("every guest thread is waiting", cpu.pc());
+    }
+}
+
+void apiReferThreadStatus(Cpu &cpu, HleContext &context) {
+    // sceKernelReferThreadStatus(thread, info).
+    // Writes a SceKernelThreadInfo structure to guest memory.
+    const u32 threadId = argument(cpu, 0);
+    const u32 infoAddress = argument(cpu, 1);
+
+    HleThread *thread = findThread(context, threadId);
+    if (thread == nullptr) {
+        returnValue(cpu, kPspErrorInvalidHandle);
+        return;
+    }
+
+    if (context.memory == nullptr || infoAddress == 0) {
+        returnValue(cpu, kPspErrorInvalidArgument);
+        return;
+    }
+
+    // SceKernelThreadInfo layout (from PSP SDK):
+    //   u32 size;            // size of structure (0x44)
+    //   char name[8];
+    //   u32 attr;
+    //   u32 status;          // 0=ready, 1=dormant, 2=running, 3=waiting, 4=suspended, 5=stopped
+    //   u32 entry;
+    //   u32 stack;
+    //   u32 stackSize;
+    //   u32 gp;
+    //   u32 fp;
+    //   u32 initPriority;
+    //   u32 currentPriority;
+    //   u32 waitType;
+    //   u32 waitId;
+    //   u32 wakeupCount;
+    //   u32 exitStatus;
+    //   u32 reserved[3];
+
+    // Map HleThread state to PSP status
+    u32 pspStatus;
+    switch (thread->state) {
+        case HleThread::kCreated:   pspStatus = 1; break; // dormant
+        case HleThread::kRunnable:  pspStatus = 0; break; // ready
+        case HleThread::kSleeping:  pspStatus = 3; break; // waiting
+        case HleThread::kWaiting:   pspStatus = 3; break; // waiting
+        case HleThread::kTerminated: pspStatus = 2; break; // running -> use 2 for "running" but terminated
+        default: pspStatus = 0;
+    }
+
+    u32 values[17];
+    values[0] = 0x44;                    // size
+    // name (8 bytes) - skip for now, leave zero
+    values[2] = thread->attributes;      // attr
+    values[3] = pspStatus;               // status
+    values[4] = thread->entry;           // entry
+    values[5] = thread->stackTop;        // stack
+    values[6] = thread->stackSize;       // stackSize
+    values[7] = 0;                       // gp
+    values[8] = thread->stackTop;        // fp (approximate)
+    values[9] = thread->priority;        // initPriority
+    values[10] = thread->priority;       // currentPriority
+    values[11] = 0;                      // waitType
+    values[12] = 0;                      // waitId
+    values[13] = 0;                      // wakeupCount
+    values[14] = static_cast<u32>(thread->exitStatus); // exitStatus
+    values[15] = 0;                      // reserved[0]
+    values[16] = 0;                      // reserved[1]
+
+    context.memory->writeBlock(infoAddress, values, sizeof(values));
+    returnValue(cpu, kPspOk);
+}
+
+void apiSuspendThread(Cpu &cpu, HleContext &context) {
+    // sceKernelSuspendThread(thread).
+    const u32 threadId = argument(cpu, 0);
+
+    HleThread *thread = findThread(context, threadId);
+    if (thread == nullptr) {
+        returnValue(cpu, kPspErrorInvalidHandle);
+        return;
+    }
+
+    if (thread->state == HleThread::kTerminated) {
+        returnValue(cpu, kPspErrorDormant);
+        return;
+    }
+
+    // If suspending the current thread, it goes to sleep.
+    if (context.currentThread != nullptr && thread->id == context.currentThread->id) {
+        thread->state = HleThread::kSleeping;
+        thread->wakeTime = UINT64_MAX; // wait forever until resumed
+        returnValue(cpu, kPspOk);
+        if (!context.scheduleNext()) {
+            cpu.halt("every guest thread is asleep", cpu.pc());
+        }
+        return;
+    }
+
+    // Suspending another thread: mark it as sleeping (suspended).
+    // The PSP actually has a distinct "suspended" state, but we reuse sleeping.
+    thread->state = HleThread::kSleeping;
+    thread->wakeTime = UINT64_MAX;
+    returnValue(cpu, kPspOk);
+}
+
+void apiResumeThread(Cpu &cpu, HleContext &context) {
+    // sceKernelResumeThread(thread).
+    const u32 threadId = argument(cpu, 0);
+
+    HleThread *thread = findThread(context, threadId);
+    if (thread == nullptr) {
+        returnValue(cpu, kPspErrorInvalidHandle);
+        return;
+    }
+
+    if (thread->state == HleThread::kTerminated) {
+        returnValue(cpu, kPspErrorDormant);
+        return;
+    }
+
+    // If the thread was suspended (sleeping with UINT64_MAX wake time),
+    // make it runnable again.
+    if (thread->state == HleThread::kSleeping && thread->wakeTime == UINT64_MAX) {
+        thread->state = HleThread::kRunnable;
+        thread->wakeTime = 0;
+        returnValue(cpu, kPspOk);
+        context.reschedule();
+        return;
+    }
+
+    returnValue(cpu, kPspOk);
+}
+
+// ---------------------------------------------------------------------------
+// Module Manager
+// ---------------------------------------------------------------------------
+
+void apiUnloadModule(Cpu &cpu, HleContext &context) {
+    // sceKernelUnloadModule(moduleId).
+    // The port runs as a single module; unload is a no-op that succeeds.
+    (void)argument(cpu, 0);
+    returnValue(cpu, kPspOk);
+}
+
+void apiStopModule(Cpu &cpu, HleContext &context) {
+    // sceKernelStopModule(moduleId, argSize, argPtr, status, option).
+    // The port has no modules to stop; succeed.
+    (void)argument(cpu, 0);
+    (void)argument(cpu, 1);
+    (void)argument(cpu, 2);
+    (void)argument(cpu, 3);
+    (void)argument(cpu, 4);
+    returnValue(cpu, kPspOk);
+}
+
+void apiStopUnloadSelfModuleWithStatus(Cpu &cpu, HleContext &context) {
+    // sceKernelStopUnloadSelfModuleWithStatus(status, argSize, argPtr, option).
+    // The game calls this to exit; halt the CPU.
+    const s32 status = static_cast<s32>(argument(cpu, 0));
+    (void)argument(cpu, 1);
+    (void)argument(cpu, 2);
+    (void)argument(cpu, 3);
+    cpu.halt("sceKernelStopUnloadSelfModuleWithStatus called", cpu.pc());
+    returnValue(cpu, status);
+}
+
+void apiGetModuleIdByAddress(Cpu &cpu, HleContext &context) {
+    // sceKernelGetModuleIdByAddress(address).
+    // The port has only the main module at a fixed base.
+    const u32 address = argument(cpu, 0);
+    // Return the main module ID (0x1000) for any address in the module range.
+    if (address >= 0x08800000 && address < 0x08C00000) {
+        returnValue(cpu, 0x1000);
+    }
+    returnValue(cpu, kPspErrorNotFound);
+}
+
+void apiGetModuleId(Cpu &cpu, HleContext &context) {
+    // sceKernelGetModuleId(name). Returns the main module ID.
+    (void)argument(cpu, 0);
+    returnValue(cpu, 0x1000);
+}
+
+void apiQueryModuleInfo(Cpu &cpu, HleContext &context) {
+    // sceKernelQueryModuleInfo(moduleId, info).
+    // Writes a SceKernelModuleInfo structure.
+    const u32 moduleId = argument(cpu, 0);
+    const u32 infoAddress = argument(cpu, 1);
+    (void)moduleId;
+
+    if (context.memory == nullptr || infoAddress == 0) {
+        returnValue(cpu, kPspErrorInvalidArgument);
+        return;
+    }
+
+    // SceKernelModuleInfo layout:
+    //   u16 size;              // 0x68
+    //   u16 attr;
+    //   u32 version;
+    //   char name[28];
+    //   u32 gp;
+    //   u32 entTop;
+    //   u32 entSize;
+    //   u32 stubTop;
+    //   u32 stubSize;
+    //   u32 moduleStart;
+    //   u32 moduleStartArgSize;
+    //   u32 moduleStartArg;
+    //   u32 bssSize;
+    //   u32 segmentInfo[4][4]; // 4 segments, each {address, size, memsize, attr}
+    //   u32 entryAddr;
+
+    u32 values[32] = {};
+    values[0] = (0x0000 << 16) | 0x0068; // attr=0, size=0x68
+    values[1] = 0x01000000;              // version
+    // name (28 bytes) - skip
+    values[8] = 0;                       // gp
+    values[9] = 0;                       // entTop
+    values[10] = 0;                      // entSize
+    values[11] = 0;                      // stubTop
+    values[12] = 0;                      // stubSize
+    values[13] = 0x08805700;             // moduleStart (entry point)
+    values[14] = 0;                      // moduleStartArgSize
+    values[15] = 0;                      // moduleStartArg
+    values[16] = 0x400000;               // bssSize
+    // segmentInfo[4][4] - all zero for now
+    values[31] = 0x08805700;             // entryAddr
+
+    context.memory->writeBlock(infoAddress, values, 0x68);
+    returnValue(cpu, kPspOk);
+}
+
 void apiChangeCurrentThreadAttr(Cpu &cpu, HleContext &context) {
     // sceKernelChangeCurrentThreadAttr(clear, set). The vector unit bit is
     // the only attribute a user thread may change.
@@ -1223,7 +1510,6 @@ void registerKernelApis(HleRegistry &registry) {
     registry.registerFunction("sceKernelVolatileMemLock", &apiVolatileMemLock);
     registry.registerFunction("sceKernelVolatileMemUnlock", &apiVolatileMemUnlock);
     registry.registerFunction("sceKernelPowerTick", &apiPowerTick);
-    registry.registerStub("sceKernelDelayThreadCB");
     registry.registerFunction("sceKernelDelaySysClockThread",
                               &apiDelaySysClockThread);
     registry.registerFunction("sceKernelWaitEventFlagCB", &apiWaitEventFlagCB);
@@ -1232,25 +1518,38 @@ void registerKernelApis(HleRegistry &registry) {
     registry.registerFunction("sceKernelAllocateFpl", &apiAllocateFpl);
     registry.registerFunction("sceKernelFreeFpl", &apiFreeFpl);
     registry.registerFunction("sceKernelDeleteFpl", &apiDeleteFpl);
-    registry.registerStub("sceKernelWaitThreadEnd");
-    registry.registerStub("sceKernelReferThreadStatus");
-    registry.registerStub("sceKernelSuspendThread");
-    registry.registerStub("sceKernelResumeThread");
+    registry.registerFunction("sceKernelDelayThreadCB", &apiDelayThreadCB);
+    registry.registerFunction("sceKernelWaitThreadEnd", &apiWaitThreadEnd);
+    registry.registerFunction("sceKernelReferThreadStatus", &apiReferThreadStatus);
+    registry.registerFunction("sceKernelSuspendThread", &apiSuspendThread);
+    registry.registerFunction("sceKernelResumeThread", &apiResumeThread);
     registry.registerFunction("sceKernelChangeThreadPriority",
                               &apiChangeThreadPriority);
     registry.registerFunction("sceKernelChangeCurrentThreadAttr",
                               &apiChangeCurrentThreadAttr);
     registry.registerFunction("sceKernelLoadModule", &apiLoadModule);
     registry.registerFunction("sceKernelStartModule", &apiStartModule);
-    registry.registerStub("sceKernelUnloadModule");
-    registry.registerStub("sceKernelStopModule");
-    registry.registerStub("sceKernelStopUnloadSelfModuleWithStatus");
-    registry.registerStub("sceKernelGetModuleIdByAddress");
-    registry.registerStub("sceKernelGetModuleId");
-    registry.registerStub("sceKernelQueryModuleInfo");
-    registry.registerStub("sceKernelStdout");
-    registry.registerStub("sceKernelStderr");
-    registry.registerStub("sceKernelStdin");
+    registry.registerFunction("sceKernelUnloadModule", &apiUnloadModule);
+    registry.registerFunction("sceKernelStopModule", &apiStopModule);
+    registry.registerFunction("sceKernelStopUnloadSelfModuleWithStatus",
+                              &apiStopUnloadSelfModuleWithStatus);
+    registry.registerFunction("sceKernelGetModuleIdByAddress",
+                              &apiGetModuleIdByAddress);
+    registry.registerFunction("sceKernelGetModuleId", &apiGetModuleId);
+    registry.registerFunction("sceKernelQueryModuleInfo",
+                              &apiQueryModuleInfo);
+    registry.registerFunction("sceKernelStdout", [] (Cpu &cpu, HleContext &context) {
+        (void)context;
+        returnValue(cpu, 1); // stdout = 1
+    });
+    registry.registerFunction("sceKernelStderr", [] (Cpu &cpu, HleContext &context) {
+        (void)context;
+        returnValue(cpu, 2); // stderr = 2
+    });
+    registry.registerFunction("sceKernelStdin", [] (Cpu &cpu, HleContext &context) {
+        (void)context;
+        returnValue(cpu, 0); // stdin = 0
+    });
 }
 
 } // namespace psp

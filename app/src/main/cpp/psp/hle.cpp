@@ -439,6 +439,26 @@ void HleContext::removeEventFlagWaiter(HleThread &thread) {
     }
 }
 
+void HleContext::wakeExpiredThreads() {
+    if (cpu == nullptr) {
+        return;
+    }
+    for (const std::unique_ptr<HleThread> &thread : threads) {
+        if (thread->state != HleThread::kSleeping ||
+            thread->wakeTime > clock) {
+            continue;
+        }
+        if (thread->waitingOnEventFlag) {
+            removeEventFlagWaiter(*thread);
+            thread->waitingOnEventFlag = false;
+            if (thread->hasState) {
+                thread->cpuState.gpr[kRegV0] = kPspErrorWaitTimeout;
+            }
+        }
+        thread->state = HleThread::kRunnable;
+    }
+}
+
 void HleContext::sleepCurrent(u64 ticks) {
     if (currentThread != nullptr) {
         currentThread->wakeTime = clock + ticks;

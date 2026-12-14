@@ -380,6 +380,228 @@ void apiMpegFinish(Cpu &cpu, HleContext &context) {
     returnValue(cpu, kPspOk);
 }
 
+// ---------------------------------------------------------------------------
+// PSMF Player (video playback) - signature-correct stubs
+// ---------------------------------------------------------------------------
+// The game uses PSMF for video playback. We track player instances with
+// minimal state so the game's video thread progresses. No actual decoding
+// is performed; calls report end-of-stream / zero data correctly.
+
+struct PsmfPlayerState {
+    bool created = false;
+    bool started = false;
+    u32 status = 0; // 0=stopped, 1=playing, 2=paused, 3=ended
+    u32 psmfData = 0;
+    u32 tempBuf = 0;
+    u32 audioOutSize = 0;
+    u64 videoTimestamp = 0;
+    u64 audioTimestamp = 0;
+};
+
+static std::map<u32, PsmfPlayerState> &psmfPlayers() {
+    static std::map<u32, PsmfPlayerState> players;
+    return players;
+}
+
+static u32 nextPsmfId() {
+    static u32 next = 0x2000;
+    return next++;
+}
+
+void apiPsmfPlayerCreate(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerCreate(libMpeg, option).
+    const u32 libMpeg = argument(cpu, 0);
+    const u32 option = argument(cpu, 1);
+    (void)libMpeg;
+    (void)option;
+    u32 playerId = nextPsmfId();
+    psmfPlayers()[playerId] = PsmfPlayerState();
+    psmfPlayers()[playerId].created = true;
+    returnValue(cpu, static_cast<s32>(playerId));
+}
+
+void apiPsmfPlayerDelete(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerDelete(player).
+    const u32 player = argument(cpu, 0);
+    psmfPlayers().erase(player);
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerSetPsmf(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerSetPsmf(player, psmfData, size).
+    const u32 player = argument(cpu, 0);
+    const u32 psmfData = argument(cpu, 1);
+    const u32 size = argument(cpu, 2);
+    (void)size;
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        it->second.psmfData = psmfData;
+        it->second.status = 0; // stopped
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerSetTempBuf(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerSetTempBuf(player, buffer, size).
+    const u32 player = argument(cpu, 0);
+    const u32 buffer = argument(cpu, 1);
+    const u32 size = argument(cpu, 2);
+    (void)size;
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        it->second.tempBuf = buffer;
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerConfigPlayer(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerConfigPlayer(player, config).
+    const u32 player = argument(cpu, 0);
+    const u32 config = argument(cpu, 1);
+    (void)config;
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        // Configuration applied
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerStart(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerStart(player).
+    const u32 player = argument(cpu, 0);
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        it->second.started = true;
+        it->second.status = 1; // playing
+        it->second.videoTimestamp = 0;
+        it->second.audioTimestamp = 0;
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerStop(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerStop(player).
+    const u32 player = argument(cpu, 0);
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        it->second.started = false;
+        it->second.status = 3; // ended
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerBreak(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerBreak(player).
+    const u32 player = argument(cpu, 0);
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        it->second.started = false;
+        it->second.status = 3; // ended
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerUpdate(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerUpdate(player, timestamp).
+    // Advances the player's internal timestamp. No actual decode.
+    const u32 player = argument(cpu, 0);
+    const u32 timestamp = argument(cpu, 1);
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        it->second.videoTimestamp = timestamp;
+        it->second.audioTimestamp = timestamp;
+        // After some updates, report ended so the game doesn't spin forever.
+        if (timestamp > 1000000) { // ~1 second
+            it->second.status = 3; // ended
+        }
+    }
+    returnValue(cpu, kPspOk);
+    // decode deferred: reports end-of-stream after brief playback
+}
+
+void apiPsmfPlayerGetCurrentStatus(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerGetCurrentStatus(player, status).
+    const u32 player = argument(cpu, 0);
+    const u32 statusAddress = argument(cpu, 1);
+    auto it = psmfPlayers().find(player);
+    u32 status = 0;
+    if (it != psmfPlayers().end()) {
+        status = it->second.status;
+    }
+    if (context.memory != nullptr && statusAddress != 0) {
+        context.memory->write32(statusAddress, status);
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerGetAudioOutSize(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerGetAudioOutSize(player, size).
+    const u32 player = argument(cpu, 0);
+    const u32 sizeAddress = argument(cpu, 1);
+    auto it = psmfPlayers().find(player);
+    u32 size = 0;
+    if (it != psmfPlayers().end()) {
+        size = it->second.audioOutSize;
+    }
+    if (context.memory != nullptr && sizeAddress != 0) {
+        context.memory->write32(sizeAddress, size);
+    }
+    returnValue(cpu, kPspOk);
+}
+
+void apiPsmfPlayerGetAudioData(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerGetAudioData(player, buffer, size, timestamp).
+    // Report zero audio data (end of stream).
+    const u32 player = argument(cpu, 0);
+    const u32 buffer = argument(cpu, 1);
+    const u32 size = argument(cpu, 2);
+    const u32 timestampAddress = argument(cpu, 3);
+    (void)player;
+    (void)size;
+    if (context.memory != nullptr) {
+        if (buffer != 0) {
+            context.memory->fill(buffer, 0, size);
+        }
+        if (timestampAddress != 0) {
+            context.memory->write32(timestampAddress, 0);
+        }
+    }
+    returnValue(cpu, 0); // zero bytes returned
+    // decode deferred: reports end-of-stream (zero audio)
+}
+
+void apiPsmfPlayerGetVideoData(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerGetVideoData(player, buffer, size, timestamp).
+    // Report zero video data (end of stream).
+    const u32 player = argument(cpu, 0);
+    const u32 buffer = argument(cpu, 1);
+    const u32 size = argument(cpu, 2);
+    const u32 timestampAddress = argument(cpu, 3);
+    (void)player;
+    (void)size;
+    if (context.memory != nullptr) {
+        if (buffer != 0) {
+            context.memory->fill(buffer, 0, size);
+        }
+        if (timestampAddress != 0) {
+            context.memory->write32(timestampAddress, 0);
+        }
+    }
+    returnValue(cpu, 0); // zero bytes returned
+    // decode deferred: reports end-of-stream (zero video)
+}
+
+void apiPsmfPlayerReleasePsmf(Cpu &cpu, HleContext &context) {
+    // scePsmfPlayerReleasePsmf(player).
+    const u32 player = argument(cpu, 0);
+    auto it = psmfPlayers().find(player);
+    if (it != psmfPlayers().end()) {
+        it->second.psmfData = 0;
+        it->second.status = 0;
+    }
+    returnValue(cpu, kPspOk);
+}
+
 } // namespace
 
 void registerMediaApis(HleRegistry &registry) {
@@ -423,20 +645,20 @@ void registerMediaApis(HleRegistry &registry) {
     registry.registerFunction("sceMpegInit", &apiMpegInit);
     registry.registerFunction("sceMpegFinish", &apiMpegFinish);
 
-    registry.registerStub("scePsmfPlayerStop");
-    registry.registerStub("scePsmfPlayerConfigPlayer");
-    registry.registerStub("scePsmfPlayerCreate");
-    registry.registerStub("scePsmfPlayerBreak");
-    registry.registerStub("scePsmfPlayerSetTempBuf");
-    registry.registerStub("scePsmfPlayerSetPsmf");
-    registry.registerStub("scePsmfPlayerGetAudioOutSize");
-    registry.registerStub("scePsmfPlayerGetVideoData");
-    registry.registerStub("scePsmfPlayerStart");
-    registry.registerStub("scePsmfPlayerDelete");
-    registry.registerStub("scePsmfPlayerUpdate");
-    registry.registerStub("scePsmfPlayerGetAudioData");
-    registry.registerStub("scePsmfPlayerReleasePsmf");
-    registry.registerStub("scePsmfPlayerGetCurrentStatus");
+    registry.registerFunction("scePsmfPlayerCreate", &apiPsmfPlayerCreate);
+    registry.registerFunction("scePsmfPlayerDelete", &apiPsmfPlayerDelete);
+    registry.registerFunction("scePsmfPlayerSetPsmf", &apiPsmfPlayerSetPsmf);
+    registry.registerFunction("scePsmfPlayerSetTempBuf", &apiPsmfPlayerSetTempBuf);
+    registry.registerFunction("scePsmfPlayerConfigPlayer", &apiPsmfPlayerConfigPlayer);
+    registry.registerFunction("scePsmfPlayerStart", &apiPsmfPlayerStart);
+    registry.registerFunction("scePsmfPlayerStop", &apiPsmfPlayerStop);
+    registry.registerFunction("scePsmfPlayerBreak", &apiPsmfPlayerBreak);
+    registry.registerFunction("scePsmfPlayerUpdate", &apiPsmfPlayerUpdate);
+    registry.registerFunction("scePsmfPlayerGetCurrentStatus", &apiPsmfPlayerGetCurrentStatus);
+    registry.registerFunction("scePsmfPlayerGetAudioOutSize", &apiPsmfPlayerGetAudioOutSize);
+    registry.registerFunction("scePsmfPlayerGetAudioData", &apiPsmfPlayerGetAudioData);
+    registry.registerFunction("scePsmfPlayerGetVideoData", &apiPsmfPlayerGetVideoData);
+    registry.registerFunction("scePsmfPlayerReleasePsmf", &apiPsmfPlayerReleasePsmf);
 }
 
 } // namespace psp

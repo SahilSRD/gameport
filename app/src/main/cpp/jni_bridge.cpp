@@ -11,6 +11,9 @@
 //   Java_com_gameport_MainActivity_nativeTouch
 //   Java_com_gameport_MainActivity_nativeVersion
 //   Java_com_gameport_MainActivity_nativeShutdown
+//   Java_com_gameport_MainActivity_nativeSetGameRoot
+//   Java_com_gameport_MainActivity_nativeHasGameData
+//   Java_com_gameport_MainActivity_nativeGameDataError
 
 #include <jni.h>
 
@@ -51,6 +54,25 @@ JNIEXPORT jboolean JNICALL Java_com_gameport_MainActivity_nativeInit(
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT void JNICALL Java_com_gameport_MainActivity_nativeSetGameRoot(
+    JNIEnv *env, jobject /* thiz */, jstring gameRootPath) {
+    if (gameRootPath == nullptr) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag, "nativeSetGameRoot: null path");
+        return;
+    }
+    const char *text = env->GetStringUTFChars(gameRootPath, nullptr);
+    if (text != nullptr) {
+        gameport::engine().setExplicitGameRoot(text);
+        env->ReleaseStringUTFChars(gameRootPath, text);
+    }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_gameport_MainActivity_nativeHasGameData(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return gameport::engine().hasGameData() ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL Java_com_gameport_MainActivity_nativeResize(JNIEnv *env, jobject /* thiz */,
                                                                     jint width, jint height) {
     (void)env;
@@ -82,6 +104,12 @@ JNIEXPORT void JNICALL Java_com_gameport_MainActivity_nativeShutdown(JNIEnv *env
                                                                       jobject /* thiz */) {
     (void)env;
     gameport::engine().shutdown();
+}
+
+JNIEXPORT jstring JNICALL Java_com_gameport_MainActivity_nativeGameDataError(JNIEnv *env,
+                                                                             jobject /* thiz */) {
+    const std::string &error = gameport::engine().lastGameDataError();
+    return env->NewStringUTF(error.empty() ? "" : error.c_str());
 }
 
 } // extern "C"

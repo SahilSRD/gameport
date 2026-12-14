@@ -102,6 +102,15 @@ void GameRuntime::runSlice(u64 instructions) {
     }
     const u64 executed = cpu_.run(instructions);
     instructions_ += executed;
+
+    // Advance the virtual clock based on instructions executed.
+    // PSP CPU runs at ~333 MHz = 333,000 instructions per millisecond.
+    constexpr u64 kInstructionsPerMs = 333000;
+    if (executed > 0) {
+        context_.clock += executed / kInstructionsPerMs;
+        context_.wakeExpiredThreads();
+    }
+
     u64 total = 0;
     for (const auto &entry : context_.callCounts) {
         total += entry.second;

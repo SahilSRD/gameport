@@ -8,6 +8,14 @@
 
     <!-- No INTERNET permission: the game runs fully offline. -->
 
+    <!-- READ_EXTERNAL_STORAGE for the best-effort /sdcard/game legacy fallback.
+         Only needed on API <= 32 (Android 12L and below). On API 33+ the
+         permission is not required for the app's own external files directory
+         and the legacy path is not accessible anyway. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"

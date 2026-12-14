@@ -2483,6 +2483,23 @@ int GeContext::enqueueList(u32 address, u32 stall, u32 callbackId,
 
 bool GeContext::updateStall(int id, u32 stall) {
     DisplayList *list = findList(id);
+    // If the requested list is not found or has already completed, but
+    // there is a stalled list waiting for its stall address to be moved,
+    // apply the update to that stalled list instead. This works around
+    // games that pass the magic constant (kGeListIdMagic) instead of the
+    // actual list ID returned by sceGeListEnQueue.
+    if (list == nullptr || list->state == kGeListCompleted) {
+        DisplayList *stalledList = nullptr;
+        for (DisplayList &l : lists_) {
+            if (l.state == kGeListStalled) {
+                stalledList = &l;
+                break;
+            }
+        }
+        if (stalledList != nullptr) {
+            list = stalledList;
+        }
+    }
     if (list == nullptr) {
         return false;
     }

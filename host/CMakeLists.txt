@@ -23,6 +23,8 @@ set(PSP_SOURCES
     ../app/src/main/cpp/psp/api_io.cpp
     ../app/src/main/cpp/psp/api_graphic.cpp
     ../app/src/main/cpp/psp/api_audio.cpp
+    ../app/src/main/cpp/psp/audio_mixer.cpp
+    ../app/src/main/cpp/psp/audio_stream_loader.cpp
     ../app/src/main/cpp/psp/api_media.cpp
     ../app/src/main/cpp/psp/api_utility.cpp
 )

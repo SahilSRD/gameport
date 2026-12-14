@@ -357,6 +357,76 @@ void apiChangeAsyncPriority(Cpu &cpu, HleContext &context) {
     returnValue(cpu, kPspOk);
 }
 
+void apiIoAssign(Cpu &cpu, HleContext &context) {
+    // sceIoAssign(device, devno, name, mode, unk1, unk2).
+    // The port has a fixed device table; assignment is a no-op.
+    (void)context;
+    (void)argument(cpu, 0);
+    (void)argument(cpu, 1);
+    (void)argument(cpu, 2);
+    (void)argument(cpu, 3);
+    (void)argument(cpu, 4);
+    (void)argument(cpu, 5);
+    returnValue(cpu, kPspOk);
+}
+
+void apiIoIoctlAsync(Cpu &cpu, HleContext &context) {
+    // sceIoIoctlAsync(fd, command, input, inputSize, output, outputSize, async).
+    // The port has no async I/O; delegate to synchronous ioctl.
+    const int handle = static_cast<int>(argument(cpu, 0));
+    const u32 command = argument(cpu, 1);
+    const u32 inputAddress = argument(cpu, 2);
+    const u32 inputSize = argument(cpu, 3);
+    const u32 outputAddress = argument(cpu, 4);
+    const u32 outputSize = argument(cpu, 5);
+    (void)argument(cpu, 6); // async
+
+    if (context.platform == nullptr || context.memory == nullptr) {
+        returnValue(cpu, kPspErrorInvalidHandle);
+        return;
+    }
+
+    // Reuse the synchronous ioctl logic for the commands we know.
+    switch (command) {
+    case 0x01020006: {
+        u32 sector = 0;
+        u64 size = 0;
+        if (!context.platform->fileInfo(handle, &sector, &size)) {
+            returnValue(cpu, kPspErrorInvalidHandle);
+            return;
+        }
+        if (outputAddress == 0 || outputSize < 4 ||
+            !context.memory->mapped(outputAddress)) {
+            returnValue(cpu, kPspErrorInvalidArgument);
+            return;
+        }
+        context.memory->write32(outputAddress, sector);
+        returnValue(cpu, kPspOk);
+        return;
+    }
+    case 0x01020007: {
+        u32 sector = 0;
+        u64 size = 0;
+        if (!context.platform->fileInfo(handle, &sector, &size)) {
+            returnValue(cpu, kPspErrorInvalidHandle);
+            return;
+        }
+        if (outputAddress == 0 || outputSize < 8 ||
+            !context.memory->mapped(outputAddress)) {
+            returnValue(cpu, kPspErrorInvalidArgument);
+            return;
+        }
+        context.memory->write64(outputAddress, size);
+        returnValue(cpu, kPspOk);
+        return;
+    }
+    default:
+        break;
+    }
+
+    returnValue(cpu, kPspOk);
+}
+
 } // namespace
 
 void registerIoApis(HleRegistry &registry) {
@@ -377,9 +447,8 @@ void registerIoApis(HleRegistry &registry) {
     registry.registerFunction("sceIoDevctl", &apiIoDevctl);
     registry.registerFunction("sceIoIoctl", &apiIoctl);
     registry.registerFunction("sceIoChangeAsyncPriority", &apiChangeAsyncPriority);
-
-    registry.registerStub("sceIoAssign");
-    registry.registerStub("sceIoIoctlAsync");
+    registry.registerFunction("sceIoAssign", &apiIoAssign);
+    registry.registerFunction("sceIoIoctlAsync", &apiIoIoctlAsync);
 }
 
 } // namespace psp

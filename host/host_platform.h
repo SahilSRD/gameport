@@ -23,6 +23,7 @@ using gameport::psp::u64;
 class HostPlatform : public psp::HlePlatform {
   public:
     explicit HostPlatform(std::string root);
+    ~HostPlatform() override;
 
     void log(const std::string &text) override;
 
@@ -45,6 +46,9 @@ class HostPlatform : public psp::HlePlatform {
 
     bool fileInfo(int fd, u32 *startSector, u64 *size) override;
 
+    // Audio sink: writes interleaved stereo s16 PCM to a WAV file.
+    void submitAudio(const psp::s16 *samples, psp::u32 frames, psp::u32 sampleRate) override;
+
     /** The number of files the guest has opened. */
     size_t openCount() const { return handles_.size(); }
 
@@ -52,9 +56,19 @@ class HostPlatform : public psp::HlePlatform {
     // Turns a PSP path into a host path.
     std::string translate(const std::string &path) const;
 
+    void writeWavHeader();
+    void closeAudio();
+
     std::string root_;
     std::vector<std::FILE *> handles_;
     std::vector<void *> directories_;
+
+    // Audio output WAV file state.
+    std::FILE *wavFile_ = nullptr;
+    u32 wavSampleRate_ = 0;
+    u64 dataBytesWritten_ = 0;
+    bool headerWritten_ = false;
+    bool sampleRateWarned_ = false;
 };
 
 } // namespace host

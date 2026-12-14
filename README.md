@@ -21,6 +21,7 @@ Static analysis and native-port workspace for the PSP retail release
 
 | Document | Contents |
 |---|---|
+| [`docs/STATUS.md`](docs/STATUS.md) | **Current implementation status** — verified build/test results, working/stubbed subsystems, known blockers |
 | [`analysis/ifrit_engine.md`](analysis/ifrit_engine.md) | The ifrit engine: module layout, relocations, all 216 PSP imports, subsystems, port mapping |
 | [`analysis/psp_modules.md`](analysis/psp_modules.md) | The updater and the PSMF video modules: container formats, import tables, the H.264 decode path |
 | [`analysis/bigfile_format.md`](analysis/bigfile_format.md) | The Jade "BIG" asset container (`IFRIT_BIN_PSP.BF`) |
