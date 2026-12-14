@@ -14,6 +14,7 @@
 //   Java_com_gameport_MainActivity_nativeSetGameRoot
 //   Java_com_gameport_MainActivity_nativeHasGameData
 //   Java_com_gameport_MainActivity_nativeGameDataError
+//   Java_com_gameport_MainActivity_nativeGameRoot
 
 #include <jni.h>
 
@@ -119,6 +120,18 @@ JNIEXPORT jstring JNICALL Java_com_gameport_MainActivity_nativeGameDataError(JNI
                                                                              jobject /* thiz */) {
     const std::string &error = gameport::engine().lastGameDataError();
     return env->NewStringUTF(error.empty() ? "" : error.c_str());
+}
+
+JNIEXPORT jstring JNICALL Java_com_gameport_MainActivity_nativeGameRoot(JNIEnv *env,
+                                                                        jobject /* thiz */) {
+    const std::string &root = gameport::engine().resolvedGameRoot();
+    return env->NewStringUTF(root.empty() ? "" : root.c_str());
+}
+
+JNIEXPORT jlong JNICALL Java_com_gameport_MainActivity_nativeFrameCount(JNIEnv *env,
+                                                                        jobject /* thiz */) {
+    (void)env;
+    return static_cast<jlong>(gameport::engine().frameCount());
 }
 
 } // extern "C"

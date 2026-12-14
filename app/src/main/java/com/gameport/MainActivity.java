@@ -13,9 +13,13 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import android.widget.Toast;
+import android.graphics.Typeface;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -61,8 +65,10 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     }
 
     private GLSurfaceView surfaceView;
+    private TextView statusOverlay;
     private boolean nativeReady;
     private long lastFrameNanos;
+    private long lastStatusUpdateNanos = 0L;
 
     private static final int REQUEST_PICK_GAME_TREE = 1001;
 
@@ -78,12 +84,41 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         surfaceView.setPreserveEGLContextOnPause(true);
         surfaceView.setRenderer(this);
         surfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
-        setContentView(surfaceView);
+
+        // Build a FrameLayout with the GLSurfaceView full-screen and a TextView overlay on top.
+        FrameLayout root = new FrameLayout(this);
+        FrameLayout.LayoutParams surfaceParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT);
+        root.addView(surfaceView, surfaceParams);
+
+        statusOverlay = new TextView(this);
+        statusOverlay.setTextSize(11); // sp
+        statusOverlay.setTypeface(Typeface.MONOSPACE);
+        statusOverlay.setTextColor(0xFFFFFFFF); // white
+        statusOverlay.setBackgroundColor(0xCC000000); // translucent black
+        statusOverlay.setPadding(16, 16, 16, 16);
+        FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        overlayParams.setMargins(16, 16, 16, 0);
+        root.addView(statusOverlay, overlayParams);
+
+        // Make the overlay clickable as a persistent fallback to open the picker.
+        statusOverlay.setOnClickListener(v -> pickGameDataFolder());
+        statusOverlay.setClickable(true);
+        statusOverlay.setFocusable(true);
+
+        setContentView(root);
 
         Log.i(TAG, "MainActivity created, native version = " + nativeVersion());
 
         // Restore any previously granted SAF tree URI.
         restoreSafTreeUri();
+
+        // Initial status.
+        updateStatus("initialising");
     }
 
     // ------------------------------------------------------------------ GLSurfaceView.Renderer
@@ -98,11 +133,24 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         lastFrameNanos = 0L;
         Log.i(TAG, "EGL surface created (native initialised = " + nativeReady + ")");
 
-        // If no valid game data was found, show the precise error and prompt the user.
-        if (!nativeHasGameData()) {
+        // Update status with init result and resolved root.
+        String root = nativeGameRoot();
+        if (nativeReady) {
+            updateStatus("running\nroot: " + (root.isEmpty() ? "none" : root));
+        } else {
             String error = nativeGameDataError();
-            showGameDataError(error);
-            pickGameDataFolder();
+            updateStatus("error\nroot: " + (root.isEmpty() ? "none" : root) + "\n" + error);
+        }
+
+        // If native init failed OR no valid game data, show the precise error and prompt the user.
+        // Must run on UI thread because pickGameDataFolder() calls startActivityForResult.
+        if (!nativeReady || !nativeHasGameData()) {
+            final String error = nativeGameDataError();
+            runOnUiThread(() -> {
+                showGameDataError(error);
+                // The dialog's positive button already calls pickGameDataFolder() on the UI thread.
+                // No separate pickGameDataFolder() call needed here.
+            });
         }
     }
 
@@ -123,6 +171,32 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         if (nativeReady) {
             nativeRender(deltaSeconds);
         }
+
+        // Throttled status update: at most once per second, no per-frame allocation.
+        if (now - lastStatusUpdateNanos >= 1_000_000_000L) {
+            lastStatusUpdateNanos = now;
+            if (nativeReady) {
+                // frameCount is available from native; fetch it once per second.
+                long frames = nativeFrameCount();
+                updateStatus("running\nframes: " + frames);
+            } else {
+                String root = nativeGameRoot();
+                String error = nativeGameDataError();
+                updateStatus("error\nroot: " + (root.isEmpty() ? "none" : root) + "\n" + error);
+            }
+        }
+    }
+
+    /**
+     * Updates the status overlay text on the UI thread. Safe to call from any thread.
+     * Does not allocate if the text is unchanged (caller should throttle).
+     */
+    private void updateStatus(final String text) {
+        runOnUiThread(() -> {
+            if (statusOverlay != null) {
+                statusOverlay.setText(text);
+            }
+        });
     }
 
     // ------------------------------------------------------------------ Lifecycle
@@ -146,6 +220,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     @Override
     protected void onDestroy() {
         nativeShutdown();
+        updateStatus("shut down");
         super.onDestroy();
     }
 
@@ -179,6 +254,10 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private native boolean nativeHasGameData();
 
     private native String nativeGameDataError();
+
+    private native String nativeGameRoot();
+
+    private native long nativeFrameCount();
 
     // ------------------------------------------------------------------ SAF Tree Picker & Import
 
@@ -421,6 +500,8 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
                     .show();
             // Also show a toast for accessibility / quick glance.
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            // Update the overlay as well.
+            updateStatus("error\n" + message);
         });
     }
 }

@@ -80,6 +80,12 @@ public:
      */
     const std::string &lastGameDataError() const;
 
+    /**
+     * Returns the resolved game root path that was actually used (e.g., "assets"
+     * or an absolute filesystem path). Empty if no root was resolved.
+     */
+    const std::string &resolvedGameRoot() const;
+
 private:
     Engine() = default;
 

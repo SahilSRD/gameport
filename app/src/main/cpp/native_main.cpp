@@ -200,11 +200,15 @@ void Engine::setExplicitGameRoot(const std::string &path) {
 }
 
 bool Engine::hasGameData() const {
-    return !resolvedGameRoot_.empty();
+    return initialized_ && !resolvedGameRoot_.empty();
 }
 
 const std::string &Engine::lastGameDataError() const {
     return lastGameDataError_;
+}
+
+const std::string &Engine::resolvedGameRoot() const {
+    return resolvedGameRoot_;
 }
 
 bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot,

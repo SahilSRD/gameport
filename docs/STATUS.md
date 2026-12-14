@@ -839,6 +839,49 @@ for f in $(grep -oE '[A-Za-z0-9_./-]+\.cpp' app/src/main/cpp/CMakeLists.txt); do
 done
 ```
 
+---
+
+## On-Device Visibility Fix (2026-12-14)
+
+### Root Cause
+`hasGameData()` was always true because `resolveGameRoot` returns the literal `"assets"` without validation, making the error dialog and picker dead code; and the only content view was a bare `GLSurfaceView`, so any init failure produced an unexplained black screen.
+
+### What Changed
+1. **Honest `hasGameData()`** (`native_main.cpp:202-204`): Now returns `initialized_ && !resolvedGameRoot_.empty()` — true ONLY when initialization actually succeeded, not merely because a root string was chosen.
+2. **`nativeGameRoot()` JNI getter** (`native_main.h:83-86`, `native_main.cpp:210-212`, `jni_bridge.cpp:125-129`, `MainActivity.java:258`): Returns the resolved root path (`"assets"` or absolute filesystem path) so the UI can display it. JNI symbol `Java_com_gameport_MainActivity_nativeGameRoot` matches Java exactly.
+3. **Overlay TextView** (`MainActivity.java:88-111`): Replaced bare `setContentView(surfaceView)` with a `FrameLayout` containing the `GLSurfaceView` (full-screen) and a `TextView` overlay (monospace 11sp, white on `0xCC000000`, top-left, padded, clickable). Shows version, root, status, frame count, and error.
+4. **`updateStatus(String)` helper** (`MainActivity.java:191-201`): Runs on UI thread, throttled to once per second in `onDrawFrame` (no per-frame allocation).
+5. **Error path actually runs** (`MainActivity.java:149-158`): Condition changed from `if (!nativeHasGameData())` to `if (!nativeReady || !nativeHasGameData())`. Both dialog and picker marshalled through `runOnUiThread` (dialog's positive button already on UI thread).
+6. **Persistent picker fallback** (`MainActivity.java:108-110`): Overlay `TextView` is clickable; tap calls `pickGameDataFolder()` on UI thread. Overlay text includes "tap to choose game folder" hint.
+
+### Exact On-Device Game Data Path
+**Primary (checked before APK assets):**  
+`/sdcard/Android/data/com.gameport/files/game/`  
+Must contain: `eboot.bin` (or `EBOOT.BIN`, any case) at root AND `disc0/PSP_GAME/USRDIR/` subtree.
+
+**Fallback (APK assets):**  
+`assets/game/` inside the APK (bundled `eboot.bin` + `disc0/`).
+
+### Local Build + Install Commands
+```bash
+# Build (verified working)
+cd /root/gameport/app
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64
+export ANDROID_HOME=/opt/android-sdk
+export ANDROID_SDK_ROOT=/opt/android-sdk
+./gradlew --offline validateSigningDebug assembleRelease --stacktrace
+
+# Install
+adb install -r app/build/outputs/apk/release/gameport-release-unsigned.apk
+
+# Or push game data first (Option A)
+adb shell mkdir -p /sdcard/Android/data/com.gameport/files/game
+adb push <local-game-folder>/eboot.bin /sdcard/Android/data/com.gameport/files/game/
+adb push <local-game-folder>/disc0 /sdcard/Android/data/com.gameport/files/game/
+
+# Then launch app; or use Option B (picker UI) by tapping the overlay
+```
+
 ### Syntax Check Results (All 21 Android Sources)
 
 | File | Errors | Notes |
