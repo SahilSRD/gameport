@@ -20,7 +20,12 @@
 #ifndef GAMEPORT_CORE_ASSET_LOADER_H
 #define GAMEPORT_CORE_ASSET_LOADER_H
 
+#if defined(__ANDROID__)
 #include <android/asset_manager.h>
+#if __ANDROID_API__ >= 26
+#include <aaudio/AAudio.h>
+#endif
+#endif
 
 #include <string>
 #include <vector>
@@ -66,6 +71,7 @@ public:
     psp::s64 time() override;
     psp::u32 ticks() override;
     bool fileInfo(int fd, psp::u32 *startSector, psp::u64 *size) override;
+    void submitAudio(const psp::s16 *samples, psp::u32 frames, psp::u32 sampleRate) override;
 
 private:
     // An open directory. The path is kept so that the entries can be
@@ -96,10 +102,17 @@ private:
     std::vector<AAsset *> files_;
     std::vector<DirHandle> dirs_;
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && __ANDROID_API__ >= 26
     // AAudio output stream for audio playback.
     AAudioStreamBuilder *audioBuilder_ = nullptr;
     AAudioStream *audioStream_ = nullptr;
+    bool audioStarted_ = false;
+    bool audioFailed_ = false;
+    int32_t audioRate_ = 0;
+#else
+    // AAudio needs API 26; stub members so the class layout is stable.
+    void *audioBuilder_ = nullptr;
+    void *audioStream_ = nullptr;
     bool audioStarted_ = false;
     bool audioFailed_ = false;
     int32_t audioRate_ = 0;

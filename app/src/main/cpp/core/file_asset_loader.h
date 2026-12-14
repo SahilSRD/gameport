@@ -16,6 +16,7 @@
 
 #include <string>
 #include <vector>
+#include <dirent.h>
 
 #include "psp/hle.h"
 #include "psp/types.h"

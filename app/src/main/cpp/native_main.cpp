@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -231,7 +232,7 @@ bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot,
     lastGameDataError_.clear();
 
     // Create the appropriate file system backend.
-    core::HlePlatform *platform = nullptr;
+    psp::HlePlatform *platform = nullptr;
     bool useFileAssets = false;
 
     if (resolvedGameRoot_ == "assets") {

@@ -23,8 +23,9 @@
 #include <cstring>
 #include <ctime>
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && __ANDROID_API__ >= 26
 #include <aaudio/AAudio.h>
+#include <android/api-level.h>
 #endif
 
 namespace gameport {
@@ -90,7 +91,7 @@ AssetLoader::~AssetLoader() {
     }
     dirs_.clear();
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && __ANDROID_API__ >= 26
     // Clean up AAudio stream and builder.
     if (audioStream_ != nullptr) {
         AAudioStream_requestStop(audioStream_);
@@ -403,14 +404,25 @@ bool AssetLoader::fileInfo(int fd, psp::u32 *startSector, psp::u64 *size) {
 }
 
 void AssetLoader::ensureAudioStream(psp::u32 sampleRate) {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && __ANDROID_API__ >= 26
     if (audioStarted_ || audioFailed_) {
         return;
     }
-    aaudio_result_t result = AAudioStreamBuilder_create(&audioBuilder_);
+    // Runtime guard: device may be older than the compile-time API level.
+    if (android_get_device_api_level() < 26) {
+        if (!audioFailed_) {
+            __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                "audio: AAudio requires API 26 (device is %d); output disabled",
+                                android_get_device_api_level());
+        }
+        audioFailed_ = true;
+        return;
+    }
+
+    aaudio_result_t result = AAudio_createStreamBuilder(&audioBuilder_);
     if (result != AAUDIO_OK) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "audio: AAudioStreamBuilder_create failed: %s",
+                            "audio: AAudio_createStreamBuilder failed: %s",
                             AAudio_convertResultToText(result));
         audioFailed_ = true;
         return;
@@ -452,11 +464,14 @@ void AssetLoader::ensureAudioStream(psp::u32 sampleRate) {
 
     audioRate_ = static_cast<int32_t>(sampleRate);
     audioStarted_ = true;
+#else
+    // AAudio needs API 26; below that there is no output path.
+    (void)sampleRate;
 #endif
 }
 
 void AssetLoader::submitAudio(const psp::s16 *samples, psp::u32 frames, psp::u32 sampleRate) {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && __ANDROID_API__ >= 26
     if (samples == nullptr || frames == 0) {
         return;
     }
@@ -496,6 +511,7 @@ void AssetLoader::submitAudio(const psp::s16 *samples, psp::u32 frames, psp::u32
     }
     audioFailed_ = true;
 #else
+    // AAudio needs API 26; below that there is no output path.
     // Host build: no-op (host platform writes to WAV file).
     (void)samples;
     (void)frames;

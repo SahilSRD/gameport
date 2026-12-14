@@ -45,5 +45,11 @@ target_link_libraries(gameport
     EGL
     GLESv2
     jnigraphics
-    aaudio
 )
+
+# AAudio is only available at API 26+. Conditionally link it when the target
+# platform is 26 or higher. The source code already guards AAudio usage with
+# #if __ANDROID_API__ >= 26, so this only affects the linker.
+if(ANDROID_PLATFORM VERSION_GREATER_EQUAL 26)
+    target_link_libraries(gameport PRIVATE aaudio)
+endif()
