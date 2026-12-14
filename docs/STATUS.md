@@ -884,3 +884,107 @@ cmake --build work/build-android -j
 - **Java/Gradle/APK build**: Still requires CI (Gradle not available offline; Java 25 vs Kotlin 1.8.22 incompatibility in this environment).
 - **NDK native compilation**: **Now verified locally** via the clang++ syntax-check command above.
 - The distinction is real: native `.so` build can be verified offline with the installed NDK; the full APK (Java + manifest + resources + signing) requires the Gradle/SDK toolchain only available in CI runners.
+
+---
+
+## Local Gradle Build (2026-12-14)
+
+### Working Invocation (Offline, ARM64 Host)
+
+```bash
+cd /root/gameport/app
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64
+export ANDROID_HOME=/opt/android-sdk
+export ANDROID_SDK_ROOT=/opt/android-sdk
+./gradlew --offline validateSigningDebug assembleRelease --stacktrace
+```
+
+**Prerequisites already satisfied on this host:**
+- JDK 17 at `/usr/lib/jvm/java-17-openjdk-arm64` (AGP 8.2.2 requirement)
+- Android SDK at `/opt/android-sdk` with `platforms;android-34`, `build-tools;34.0.0`, `cmake;3.22.1`, `ndk;26.3.11579264`
+- Gradle 8.2 wrapper at `app/gradlew` (downloads distro on first run; cached thereafter)
+- NDK clang shim installed at `/opt/android-sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/clang` (from `tools/android/ndk-arm64-clang.sh`)
+- aapt2 shim at `/opt/android-sdk/arm64-tools/aapt2` with `android.aapt2FromMavenOverride` in `~/.gradle/gradle.properties`
+- ARM64 CMake+ninja at `/opt/android-sdk/cmake/3.22.1/` (copied from `/opt/cmake-3.22.1-aarch64/`)
+
+**The earlier claim "Gradle is CI-only" was wrong** — the build runs fully offline on this host with the above invocation.
+
+### Root-Cause Error from CI (Reproduced Locally)
+
+**Log file:** `/root/gameport/work/gradle_local.log`
+
+**Verbatim `What went wrong:` block:**
+```
+* What went wrong:
+Execution failed for task ':compileReleaseJavaWithJavac'.
+> Compilation failed; see the compiler error output for details.
+```
+
+**Failing `> Task` lines:**
+```
+> Task :compileReleaseJavaWithJavac FAILED
+/root/gameport/app/src/main/java/com/gameport/MainActivity.java:252: error: cannot find symbol
+        int perm = getContentResolver().checkUriPermission(treeUri,
+                                       ^
+  symbol:   method checkUriPermission(Uri,int,int,int)
+  location: class ContentResolver
+/root/gameport/app/src/main/java/com/gameport/MainActivity.java:255: error: cannot find symbol
+        if (perm != ContentResolver.PERMISSION_GRANTED) {
+                                   ^
+  symbol:   variable PERMISSION_GRANTED
+  location: class ContentResolver
+/root/gameport/app/src/main/java/com/gameport/MainActivity.java:330: error: incompatible types: Class<Document> cannot be converted to Document
+                android.provider.DocumentsContract.Document.class;
+                                                           ^
+3 errors
+```
+
+**File:line references:**
+- `MainActivity.java:252` — `ContentResolver.checkUriPermission()` does not exist; correct API is `Context.checkUriPermission()` (Activity inherits it)
+- `MainActivity.java:255` — `ContentResolver.PERMISSION_GRANTED` does not exist; correct constant is `PackageManager.PERMISSION_GRANTED`
+- `MainActivity.java:330` — Nonsensical assignment of `Class<Document>` to `Document` variable; variable was unused and removed
+
+### Fix Applied
+
+| File | Line | Change |
+|------|------|--------|
+| `app/src/main/java/com/gameport/MainActivity.java` | 5 (imports) | Added `import android.content.pm.PackageManager;` |
+| `app/src/main/java/com/gameport/MainActivity.java` | 252–254 | Changed `getContentResolver().checkUriPermission(...)` → `checkUriPermission(...)` (call on Activity/Context) |
+| `app/src/main/java/com/gameport/MainActivity.java` | 255 | Changed `ContentResolver.PERMISSION_GRANTED` → `PackageManager.PERMISSION_GRANTED` |
+| `app/src/main/java/com/gameport/MainActivity.java` | 329–330 | Removed dead code `android.provider.DocumentsContract.Document document = android.provider.DocumentsContract.Document.class;` |
+
+### Build Result
+
+**APK produced locally:** ✅ **YES**
+
+```
+$ ls -l app/build/outputs/apk/release/gameport-release-unsigned.apk
+-rw-r--r--+ 1 root root 297523988 Dec 14 19:16 app/build/outputs/apk/release/gameport-release-unsigned.apk
+
+$ wc -c app/build/outputs/apk/release/gameport-release-unsigned.apk
+297523988
+
+$ unzip -l app/build/outputs/apk/release/gameport-release-unsigned.apk | grep -E "lib/arm64-v8a|classes.dex"
+  5607788  1981-01-01 01:01   classes.dex
+   766568  1981-01-01 01:01   lib/arm64-v8a/libgameport.so
+
+$ /opt/android-sdk/arm64-tools/aapt2 dump badging app/build/outputs/apk/release/gameport-release-unsigned.apk | grep -E "sdkVersion|targetSdkVersion|package"
+package: name='com.gameport' versionCode='1' versionName='0.1.0' platformBuildVersionName='14' platformBuildVersionCode='34' compileSdkVersion='34' compileSdkVersionCodename='14'
+sdkVersion:'21'
+targetSdkVersion:'34'
+```
+
+**APK metadata:**
+- Filename: `gameport-release-unsigned.apk` (matches CI expectation exactly)
+- Size: 297,523,988 bytes (~283 MB)
+- Native library: `lib/arm64-v8a/libgameport.so` (766,568 bytes) — **only ABI present**
+- `classes.dex`: 5,607,788 bytes
+- `minSdkVersion`: 21 ✅
+- `targetSdkVersion`: 34 ✅
+- Package: `com.gameport` ✅
+
+### Confirmation
+
+- **No files committed** — the tree remains dirty with only the `MainActivity.java` fixes and the `docs/STATUS.md` append.
+- **No network downloads** — the build used `--offline` and the cached Gradle distribution + SDK/NDK components.
+- **No native behaviour changes** — scope was strictly the Java compilation errors in `MainActivity.java`.

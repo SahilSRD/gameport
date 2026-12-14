@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.opengl.GLSurfaceView;
@@ -249,10 +250,10 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         }
         Uri treeUri = Uri.parse(uriString);
         // Verify we still have permission.
-        int perm = getContentResolver().checkUriPermission(treeUri,
+        int perm = checkUriPermission(treeUri,
                 android.os.Process.myPid(), android.os.Process.myUid(),
                 Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        if (perm != ContentResolver.PERMISSION_GRANTED) {
+        if (perm != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "Persisted SAF URI permission lost; clearing.");
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
@@ -323,11 +324,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
      */
     private void copyTreeRecursive(@NonNull Uri treeUri, @NonNull File targetDir,
                                    int[] copiedCount, long[] copiedBytes) throws IOException {
-        // Use DocumentFile for tree traversal (available via DocumentsContract).
-        // Since we don't have a direct DocumentFile dependency, we use
-        // ContentResolver and DocumentsContract directly.
-        android.provider.DocumentsContract.Document document =
-                android.provider.DocumentsContract.Document.class;
+        // Use ContentResolver and DocumentsContract directly for tree traversal.
         // List children of the tree URI.
         String[] projection = {
                 android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
