@@ -18,6 +18,22 @@ env:
   GRADLE_OPTS: -Dorg.gradle.daemon=false
 
 jobs:
+  host-tests:
+    name: Run host regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and run host regression tests
+        run: |
+          set -euo pipefail
+          cmake -S host -B host/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build host/build --target gameport_regression_tests -j
+          ./host/build/gameport_regression_tests
+          python3 -m py_compile tools/build_assets.py
+
   build:
     name: Build ARM64 release APK
     runs-on: ubuntu-latest

@@ -232,16 +232,19 @@ bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot,
     // externalFilesDir is passed explicitly from Java (Context.getExternalFilesDir(null)).
     resolvedGameRoot_ = resolveGameRoot(manager, explicitGameRoot_, externalFilesDir);
 
-    // Clear any previous error.
+    // Clear any previous error and module metadata.
     lastGameDataError_.clear();
+    ebootSize_ = 0;
+    ebootPatchBytes_.clear();
 
     // Create the appropriate file system backend.
     psp::HlePlatform *platform = nullptr;
     bool useFileAssets = false;
+    (void)writableRoot;
 
     if (resolvedGameRoot_ == "assets") {
-        // Fallback to APK assets.
-        assets_ = std::make_unique<core::AssetLoader>(manager, writableRoot);
+        // Fallback to APK assets under assets/game/.
+        assets_ = std::make_unique<core::AssetLoader>(manager, "game");
         platform = assets_.get();
     } else if (!resolvedGameRoot_.empty()) {
         // Use filesystem-backed loader.
@@ -255,7 +258,7 @@ bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot,
             "exists and the decrypted module is at <root>/eboot.bin (or EBOOT.BIN, any case).";
         __android_log_print(ANDROID_LOG_WARN, kLogTag, "%s", lastGameDataError_.c_str());
         // Still create AssetLoader so the app doesn't crash; hasGameData() will be false.
-        assets_ = std::make_unique<core::AssetLoader>(manager, writableRoot);
+        assets_ = std::make_unique<core::AssetLoader>(manager, "game");
         platform = assets_.get();
     }
 
@@ -270,13 +273,16 @@ bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot,
             __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", lastGameDataError_.c_str());
             return false;
         }
+        const size_t slash = modulePath.find_last_of('/');
+        const std::string moduleFileName =
+            slash == std::string::npos ? modulePath : modulePath.substr(slash + 1);
 
         // Sniff the module container type.
         ModuleKind kind = sniffModule(modulePath);
         switch (kind) {
             case ModuleKind::kElf: {
-                // Valid decrypted ELF - proceed to load.
-                if (!fileAssets_->readAsset(kModuleAssetName, &moduleImage)) {
+                // Valid decrypted ELF - proceed to load using matched case.
+                if (!fileAssets_->readAsset(moduleFileName, &moduleImage)) {
                     lastGameDataError_ = "Failed to read module from " + modulePath;
                     __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", lastGameDataError_.c_str());
                     return false;
@@ -322,6 +328,22 @@ bool Engine::initialize(AAssetManager *manager, const std::string &writableRoot,
         // the bundled module is a valid decrypted ELF. If it's not, the runtime
         // will fail with its own error.
     }
+
+    ebootSize_ = moduleImage.size();
+    constexpr size_t kWorldStartPatchOffset = 0x347600;
+    if (moduleImage.size() >= kWorldStartPatchOffset + 4) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%02x%02x%02x%02x",
+                      moduleImage[kWorldStartPatchOffset + 0],
+                      moduleImage[kWorldStartPatchOffset + 1],
+                      moduleImage[kWorldStartPatchOffset + 2],
+                      moduleImage[kWorldStartPatchOffset + 3]);
+        ebootPatchBytes_ = buf;
+    } else {
+        ebootPatchBytes_ = "short";
+    }
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "eboot size=%zu bytes@0x347600=%s",
+                        ebootSize_, ebootPatchBytes_.c_str());
 
     if (!runtime_.initialize(platform, moduleImage)) {
         lastGameDataError_ = "The game could not be started: " + runtime_.lastError();

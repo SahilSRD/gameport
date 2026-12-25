@@ -394,6 +394,7 @@ struct PsmfPlayerState {
     u32 psmfData = 0;
     u32 tempBuf = 0;
     u32 audioOutSize = 0;
+    u32 updateCount = 0;
     u64 videoTimestamp = 0;
     u64 audioTimestamp = 0;
 };
@@ -473,6 +474,7 @@ void apiPsmfPlayerStart(Cpu &cpu, HleContext &context) {
     if (it != psmfPlayers().end()) {
         it->second.started = true;
         it->second.status = 1; // playing
+        it->second.updateCount = 0;
         it->second.videoTimestamp = 0;
         it->second.audioTimestamp = 0;
     }
@@ -502,21 +504,24 @@ void apiPsmfPlayerBreak(Cpu &cpu, HleContext &context) {
 }
 
 void apiPsmfPlayerUpdate(Cpu &cpu, HleContext &context) {
-    // scePsmfPlayerUpdate(player, timestamp).
-    // Advances the player's internal timestamp. No actual decode.
+    // scePsmfPlayerUpdate(player[, timestamp]).
+    // Advances the player's internal state and completes playback cleanly so
+    // intro FMVs never block boot. No actual video decode is performed yet.
     const u32 player = argument(cpu, 0);
     const u32 timestamp = argument(cpu, 1);
     auto it = psmfPlayers().find(player);
     if (it != psmfPlayers().end()) {
         it->second.videoTimestamp = timestamp;
         it->second.audioTimestamp = timestamp;
-        // After some updates, report ended so the game doesn't spin forever.
-        if (timestamp > 1000000) { // ~1 second
+        ++it->second.updateCount;
+        // On PSP scePsmfPlayerUpdate takes one arg, so complete after a few
+        // updates even if $a1 is 0.
+        if (timestamp > 1000000 || it->second.updateCount >= 3) {
+            it->second.started = false;
             it->second.status = 3; // ended
         }
     }
     returnValue(cpu, kPspOk);
-    // decode deferred: reports end-of-stream after brief playback
 }
 
 void apiPsmfPlayerGetCurrentStatus(Cpu &cpu, HleContext &context) {

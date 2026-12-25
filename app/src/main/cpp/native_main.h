@@ -105,12 +105,34 @@ public:
     // GE command/draw counters
     uint64_t geCommandCount() const { return runtime_.geCommandCount(); }
     uint64_t geDrawCount() const { return runtime_.geDrawCount(); }
+    uint64_t geUnknownCount() const { return runtime_.geUnknownCount(); }
+    uint32_t geStalledListCount() const { return runtime_.geStalledListCount(); }
 
     // GE framebuffer readback and display setup counters
+    uint32_t displayFramebuffer() const { return runtime_.displayFramebuffer(); }
+    uint32_t renderFramebuffer() const { return runtime_.renderFramebuffer(); }
+    uint32_t renderFramebufferStride() const { return runtime_.renderFramebufferStride(); }
     uint32_t lastNonBlackPixels() const { return runtime_.lastNonBlackPixels(); }
     uint32_t lastTotalPixels() const { return runtime_.lastTotalPixels(); }
+    uint32_t lastDisplayNonBlackPixels() const { return runtime_.lastDisplayNonBlackPixels(); }
+    uint32_t lastRenderNonBlackPixels() const { return runtime_.lastRenderNonBlackPixels(); }
+    uint32_t lastReadSource() const { return runtime_.lastReadSource(); }
     uint32_t displaySetFrameBufCalls() const { return runtime_.displaySetFrameBufCalls(); }
     uint32_t displaySetModeCalls() const { return runtime_.displaySetModeCalls(); }
+
+    // Guest execution and HLE counters
+    uint64_t instructionsExecuted() const { return runtime_.instructionsExecuted(); }
+    uint64_t clockMs() const { return runtime_.clockMs(); }
+    uint64_t guestBudget() const { return guestBudget_; }
+    uint32_t threadCount() const { return static_cast<uint32_t>(runtime_.threadCount()); }
+    uint32_t runnableThreadCount() const { return runtime_.runnableThreadCount(); }
+    uint32_t sleepingThreadCount() const { return runtime_.sleepingThreadCount(); }
+    uint32_t waitingThreadCount() const { return runtime_.waitingThreadCount(); }
+    std::string topApiCall() const { return runtime_.topApiCall(); }
+
+    // Loaded module metadata (verifies whether eboot.bin has the 0x347600 patch)
+    size_t ebootSize() const { return ebootSize_; }
+    const std::string &ebootPatchBytes() const { return ebootPatchBytes_; }
 
 private:
     Engine() = default;
@@ -142,6 +164,10 @@ private:
 
     // Last game data validation error, for surfacing to the UI.
     std::string lastGameDataError_;
+
+    // Startup module inspection metadata.
+    size_t ebootSize_ = 0;
+    std::string ebootPatchBytes_;
 };
 
 /** Process-wide engine instance. */

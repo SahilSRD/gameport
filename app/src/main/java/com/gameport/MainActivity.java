@@ -15,6 +15,7 @@ import android.os.Environment;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -29,6 +30,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Locale;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -66,6 +68,8 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
 
     private GLSurfaceView surfaceView;
     private TextView statusOverlay;
+    private TextView overlayToggle;
+    private boolean overlayVisible = true;
     private boolean nativeReady;
     private long lastFrameNanos;
     private long lastStatusUpdateNanos = 0L;
@@ -93,22 +97,50 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         root.addView(surfaceView, surfaceParams);
 
         statusOverlay = new TextView(this);
-        statusOverlay.setTextSize(11); // sp
+        statusOverlay.setTextSize(10); // sp
         statusOverlay.setTypeface(Typeface.MONOSPACE);
         statusOverlay.setTextColor(0xFFFFFFFF); // white
         statusOverlay.setBackgroundColor(0xCC000000); // translucent black
-        statusOverlay.setPadding(16, 16, 16, 16);
+        statusOverlay.setPadding(12, 10, 12, 10);
         FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
-        overlayParams.setMargins(16, 16, 16, 0);
+        overlayParams.setMargins(12, 12, 120, 0);
         root.addView(statusOverlay, overlayParams);
 
-        // Make the overlay clickable as a persistent fallback to open the picker.
-        statusOverlay.setOnClickListener(v -> pickGameDataFolder());
+        // Open the folder picker on tap when game data is missing/broken, or on long press anytime.
+        statusOverlay.setOnClickListener(v -> {
+            if (!nativeReady || !nativeHasGameData()) {
+                pickGameDataFolder();
+            }
+        });
+        statusOverlay.setOnLongClickListener(v -> {
+            pickGameDataFolder();
+            return true;
+        });
         statusOverlay.setClickable(true);
         statusOverlay.setFocusable(true);
+
+        // Compact corner chip to toggle the diagnostic overlay on/off.
+        overlayToggle = new TextView(this);
+        overlayToggle.setText("HIDE");
+        overlayToggle.setTextSize(10);
+        overlayToggle.setTypeface(Typeface.MONOSPACE);
+        overlayToggle.setTextColor(0xFFFFFFFF);
+        overlayToggle.setBackgroundColor(0xCC222222);
+        overlayToggle.setPadding(16, 10, 16, 10);
+        FrameLayout.LayoutParams toggleParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        toggleParams.setMargins(0, 12, 12, 0);
+        overlayToggle.setOnClickListener(v -> {
+            overlayVisible = !overlayVisible;
+            statusOverlay.setVisibility(overlayVisible ? View.VISIBLE : View.GONE);
+            overlayToggle.setText(overlayVisible ? "HIDE" : "DBG");
+        });
+        root.addView(overlayToggle, toggleParams);
 
         setContentView(root);
 
@@ -176,25 +208,45 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         if (now - lastStatusUpdateNanos >= 1_000_000_000L) {
             lastStatusUpdateNanos = now;
             if (nativeReady) {
-                // frameCount is available from native; fetch it once per second.
                 long frames = nativeFrameCount();
+                long instr = nativeInstructions();
+                long clockMs = nativeClockMs();
+                long budget = nativeGuestBudget();
+                int thrTotal = nativeThreadCount();
+                int thrRun = nativeRunnableThreads();
+                int thrSleep = nativeSleepingThreads();
+                int thrWait = nativeWaitingThreads();
+                String topApi = nativeTopApiCall();
+
                 long geCmds = nativeGeCommands();
-                long blitAttempts = nativeBlitAttempts();
+                long geDraws = nativeGeDraws();
+                long geUnk = nativeGeUnknown();
+                int geStalled = nativeGeStalledLists();
+
                 long blitSuccess = nativeBlitSuccess();
                 long blitRejected = nativeBlitRejected();
                 int blitReason = nativeBlitReason();
                 int guestW = nativeGuestWidth();
                 int guestH = nativeGuestHeight();
                 long pixelBytes = nativePixelBytes();
+
+                int dispAddr = nativeDisplayFramebuffer();
                 int dispW = nativeDisplayWidth();
                 int dispH = nativeDisplayHeight();
                 int dispStride = nativeDisplayStride();
-                int nonBlackPixels = nativeNonBlackPixels();
+                int dispNonBlack = nativeDisplayNonBlackPixels();
+
+                int fbAddr = nativeRenderFramebuffer();
+                int fbStride = nativeRenderStride();
+                int fbNonBlack = nativeRenderNonBlackPixels();
+
+                int readSource = nativeReadSource();
                 int totalPixels = nativeTotalPixels();
                 int setFramebufferCalls = nativeDisplaySetFramebufCalls();
                 int setModeCalls = nativeDisplaySetModeCalls();
+                long ebootSize = nativeEbootSize();
+                String ebootBytes = nativeEbootPatchBytes();
 
-                String blitStatus = (blitRejected > 0) ? "an" : "ok";
                 String reasonStr;
                 switch (blitReason) {
                     case 0: reasonStr = "none"; break;
@@ -203,17 +255,29 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
                     case 3: reasonStr = "short-buffer"; break;
                     default: reasonStr = "unk" + blitReason; break;
                 }
-                if (reasonStr.length() > 24) reasonStr = reasonStr.substring(0, 24);
+                String srcStr;
+                switch (readSource) {
+                    case 1: srcStr = "disp"; break;
+                    case 2: srcStr = "fb"; break;
+                    default: srcStr = "none"; break;
+                }
 
-                String line1 = "running";
-                String line2 = "frames: " + frames + "  ge: " + geCmds;
-                String line3 = "blit: " + blitStatus + "  guest: " + guestW + "x" + guestH
-                        + " px:" + pixelBytes + "  disp: " + dispW + "x" + dispH
-                        + " stride:" + dispStride + "  why: " + reasonStr;
-                String line4 = "read: " + nonBlackPixels + "/" + totalPixels + " px"
-                        + "  setfb: " + setFramebufferCalls + "  setmode: " + setModeCalls;
+                String line1 = "running | eboot:" + ebootSize + "B @347600=" + ebootBytes;
+                String line2 = "f:" + frames + " i:" + instr + " clk:" + clockMs + "ms bud:" + budget;
+                String line3 = "thr:" + thrTotal + "(r" + thrRun + "/s" + thrSleep + "/w" + thrWait
+                        + ") top:" + topApi;
+                String line4 = "ge:" + geCmds + "/d" + geDraws + "/u" + geUnk + "/st" + geStalled
+                        + " setfb:" + setFramebufferCalls + " mode:" + setModeCalls;
+                String line5 = String.format(Locale.US,
+                        "disp:0x%08x %dx%d/s%d px:%d/%d",
+                        dispAddr, dispW, dispH, dispStride, dispNonBlack, totalPixels);
+                String line6 = String.format(Locale.US,
+                        "fb:0x%08x/s%d px:%d src:%s blit:%d/%d %dx%d b:%d why:%s",
+                        fbAddr, fbStride, fbNonBlack, srcStr, blitSuccess, blitRejected,
+                        guestW, guestH, pixelBytes, reasonStr);
 
-                updateStatus(line1 + "\n" + line2 + "\n" + line3 + "\n" + line4);
+                updateStatus(line1 + "\n" + line2 + "\n" + line3 + "\n"
+                        + line4 + "\n" + line5 + "\n" + line6);
             } else {
                 String root = nativeGameRoot();
                 String error = nativeGameDataError();
@@ -310,6 +374,25 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private native int nativeTotalPixels();
     private native int nativeDisplaySetFramebufCalls();
     private native int nativeDisplaySetModeCalls();
+    private native long nativeGeDraws();
+    private native long nativeGeUnknown();
+    private native int nativeGeStalledLists();
+    private native int nativeDisplayFramebuffer();
+    private native int nativeRenderFramebuffer();
+    private native int nativeRenderStride();
+    private native int nativeDisplayNonBlackPixels();
+    private native int nativeRenderNonBlackPixels();
+    private native int nativeReadSource();
+    private native long nativeInstructions();
+    private native long nativeClockMs();
+    private native long nativeGuestBudget();
+    private native int nativeThreadCount();
+    private native int nativeRunnableThreads();
+    private native int nativeSleepingThreads();
+    private native int nativeWaitingThreads();
+    private native String nativeTopApiCall();
+    private native long nativeEbootSize();
+    private native String nativeEbootPatchBytes();
 
     // ------------------------------------------------------------------ SAF Tree Picker & Import
 

@@ -349,6 +349,108 @@ bool traceEnabled() {
     return count > 0 && gTracedLists < count && gListIndex > after;
 }
 
+size_t remainingRegionBytes(const Memory &memory, u32 address) {
+    if (address == 0) {
+        return 0;
+    }
+    const MemoryRegion *region = memory.regionAt(address);
+    if (region == nullptr || address < region->base) {
+        return 0;
+    }
+    const u32 offset = address - region->base;
+    if (offset >= region->size) {
+        return 0;
+    }
+    return static_cast<size_t>(region->size - offset);
+}
+
+// Decodes one PSP hardware pixel (BGR565, ABGR1555, ABGR4444, ABGR8888) to
+// 8-bit RGBA channels.
+void decodePixelRgba(const u8 *bytes, u32 format, u32 *r, u32 *g, u32 *b, u32 *a) {
+    if (format == kGeFormat565) {
+        const u16 value = readLE16(bytes);
+        *r = (value & 0x1Fu) * 255u / 31u;
+        *g = ((value >> 5) & 0x3Fu) * 255u / 63u;
+        *b = ((value >> 11) & 0x1Fu) * 255u / 31u;
+        *a = 255u;
+    } else if (format == kGeFormat5551) {
+        const u16 value = readLE16(bytes);
+        *r = (value & 0x1Fu) * 255u / 31u;
+        *g = ((value >> 5) & 0x1Fu) * 255u / 31u;
+        *b = ((value >> 10) & 0x1Fu) * 255u / 31u;
+        *a = (value & 0x8000u) != 0 ? 255u : 0u;
+    } else if (format == kGeFormat4444) {
+        const u16 value = readLE16(bytes);
+        *r = (value & 0xFu) * 17u;
+        *g = ((value >> 4) & 0xFu) * 17u;
+        *b = ((value >> 8) & 0xFu) * 17u;
+        *a = ((value >> 12) & 0xFu) * 17u;
+    } else {
+        const u32 value = readLE32(bytes);
+        *r = value & 0xFFu;
+        *g = (value >> 8) & 0xFFu;
+        *b = (value >> 16) & 0xFFu;
+        *a = (value >> 24) & 0xFFu;
+    }
+}
+
+void packPixelRgba(u8 *pixel, u32 format, u32 r, u32 g, u32 b, u32 a) {
+    if (format == kGeFormat565) {
+        const u16 value = static_cast<u16>((r >> 3) | ((g >> 2) << 5) |
+                                           ((b >> 3) << 11));
+        pixel[0] = static_cast<u8>(value & 0xFFu);
+        pixel[1] = static_cast<u8>(value >> 8);
+    } else if (format == kGeFormat5551) {
+        const u16 value = static_cast<u16>((r >> 3) | ((g >> 3) << 5) |
+                                           ((b >> 3) << 10) |
+                                           (a >= 128u ? 0x8000u : 0u));
+        pixel[0] = static_cast<u8>(value & 0xFFu);
+        pixel[1] = static_cast<u8>(value >> 8);
+    } else if (format == kGeFormat4444) {
+        const u16 value = static_cast<u16>((r >> 4) | ((g >> 4) << 4) |
+                                           ((b >> 4) << 8) | ((a >> 4) << 12));
+        pixel[0] = static_cast<u8>(value & 0xFFu);
+        pixel[1] = static_cast<u8>(value >> 8);
+    } else {
+        const u32 value = r | (g << 8) | (b << 16) | (a << 24);
+        pixel[0] = static_cast<u8>(value & 0xFFu);
+        pixel[1] = static_cast<u8>((value >> 8) & 0xFFu);
+        pixel[2] = static_cast<u8>((value >> 16) & 0xFFu);
+        pixel[3] = static_cast<u8>((value >> 24) & 0xFFu);
+    }
+}
+
+u32 countNonBlackPixelsInBuffer(const Memory &memory, u32 address, u32 stride,
+                                u32 format, u32 width, u32 height) {
+    if (address == 0 || stride == 0 || width == 0 || height == 0) {
+        return 0;
+    }
+    const u8 *pixels = memory.hostPointer(address);
+    const size_t available = remainingRegionBytes(memory, address);
+    if (pixels == nullptr || available == 0) {
+        return 0;
+    }
+    const u32 bytesPerPixel = format < 3 ? 2 : 4;
+    const size_t rowSpan = static_cast<size_t>(width) * bytesPerPixel;
+    u32 nonBlackPixels = 0;
+    for (u32 y = 0; y < height; ++y) {
+        const size_t rowOffset = static_cast<size_t>(y) * stride * bytesPerPixel;
+        if (rowOffset + rowSpan > available) {
+            break;
+        }
+        const u8 *row = pixels + rowOffset;
+        for (u32 x = 0; x < width; ++x) {
+            u32 r = 0, g = 0, b = 0, a = 255;
+            decodePixelRgba(row + static_cast<size_t>(x) * bytesPerPixel, format,
+                            &r, &g, &b, &a);
+            if (r != 0 || g != 0 || b != 0) {
+                ++nonBlackPixels;
+            }
+        }
+    }
+    return nonBlackPixels;
+}
+
 } // namespace
 
 GeContext::GeContext(Memory &memory) : memory_(memory) {
@@ -411,11 +513,23 @@ void GeContext::reset() {
     }
     clutAddress_ = 0;
     clutAddressUpper_ = 0;
+    clutFormat_ = 3;
 
     commandCount_ = 0;
     drawCount_ = 0;
     unknownCount_ = 0;
     ignoredCount_ = 0;
+    pixelCount_ = 0;
+    culledCount_ = 0;
+    brightPixelCount_ = 0;
+    normalDrawnSinceLastClear_ = false;
+    lastNonBlackPixels_ = 0;
+    lastTotalPixels_ = 0;
+    lastDisplayNonBlackPixels_ = 0;
+    lastRenderNonBlackPixels_ = 0;
+    lastReadSource_ = 0;
+    lastReadHadAddress_ = false;
+    lastReadHadStride_ = false;
 
     lists_.clear();
     currentList_ = -1;
@@ -425,6 +539,8 @@ void GeContext::setDisplayFramebuffer(u32 address, u32 stride, u32 format) {
     displayFramebuffer_ = address;
     displayStride_ = stride;
     displayFormat_ = format;
+    // Frame boundary: allow the next frame's clear strips to run again.
+    normalDrawnSinceLastClear_ = false;
     ++displaySetFrameBufCalls_;
 }
 
@@ -437,90 +553,97 @@ void GeContext::setDisplaySize(u32 width, u32 height) {
 void GeContext::readDisplayFramebuffer(std::vector<u8> *out) const {
     lastNonBlackPixels_ = 0;
     lastTotalPixels_ = 0;
+    lastDisplayNonBlackPixels_ = 0;
+    lastRenderNonBlackPixels_ = 0;
+    lastReadSource_ = 0;
     lastReadHadAddress_ = false;
     lastReadHadStride_ = false;
     if (out == nullptr) {
         return;
     }
+    out->clear();
     const u32 width = displayWidth_;
     const u32 height = displayHeight_;
-    out->assign(static_cast<size_t>(width) * height * 4, 0);
     if (width == 0 || height == 0) {
         return;
     }
 
-    // The picture the display shows is the one the game pointed the
-    // display at. Before the game sets that up, the engine's own render
-    // target is what it drew into, so that is used instead. The game uses
-    // double buffering: it alternates the display between two buffers but
-    // renders into whichever buffer the GE framebuffer register points at,
-    // so prefer the render target when the two differ.
-    u32 address = framebufferAddress_ != 0 ? framebufferAddress_ : displayFramebuffer_;
-    u32 stride = framebufferAddress_ != 0 ? framebufferWidth_ : displayStride_;
-    u32 format = framebufferAddress_ != 0 ? framebufferFormat_ : displayFormat_;
+    // Prefer the scanout buffer set via sceDisplaySetFrameBuf to match real
+    // PSP presentation, falling back to the GE render target before the game
+    // calls sceDisplaySetFrameBuf.
+    u32 address = displayFramebuffer_;
+    u32 stride = displayStride_;
+    u32 format = displayFormat_;
+    u32 source = 1;
     if (address == 0 || stride == 0) {
-        address = displayFramebuffer_;
-        stride = displayStride_;
-        format = displayFormat_;
+        address = framebufferAddress_;
+        stride = framebufferWidth_;
+        format = framebufferFormat_;
+        source = 2;
     }
     if (address == 0 || stride == 0) {
         return;
     }
 
     const u8 *pixels = memory_.hostPointer(address);
-    if (pixels == nullptr) {
+    const size_t available = remainingRegionBytes(memory_, address);
+    if (pixels == nullptr || available == 0) {
         return;
     }
 
-    lastReadHadAddress_ = address != 0;
-    lastReadHadStride_ = stride != 0;
+    out->assign(static_cast<size_t>(width) * height * 4, 0);
+    lastReadHadAddress_ = true;
+    lastReadHadStride_ = true;
+    lastReadSource_ = source;
     lastTotalPixels_ = width * height;
 
     const u32 bytesPerPixel = format < 3 ? 2 : 4;
+    const size_t rowSpan = static_cast<size_t>(width) * bytesPerPixel;
     u32 nonBlackPixels = 0;
     for (u32 y = 0; y < height; ++y) {
-        const u8 *row = pixels + static_cast<size_t>(y) * stride * bytesPerPixel;
+        const size_t rowOffset = static_cast<size_t>(y) * stride * bytesPerPixel;
+        if (rowOffset + rowSpan > available) {
+            break;
+        }
+        const u8 *row = pixels + rowOffset;
         u8 *destination = out->data() + static_cast<size_t>(y) * width * 4;
         for (u32 x = 0; x < width; ++x) {
             u32 r = 0;
             u32 g = 0;
             u32 b = 0;
             u32 a = 255;
-            if (format == kGeFormat565) {
-                const u16 value = readLE16(row + x * 2);
-                r = ((value >> 11) & 0x1F) * 255 / 31;
-                g = ((value >> 5) & 0x3F) * 255 / 63;
-                b = (value & 0x1F) * 255 / 31;
-            } else if (format == kGeFormat5551) {
-                const u16 value = readLE16(row + x * 2);
-                r = ((value >> 11) & 0x1F) * 255 / 31;
-                g = ((value >> 6) & 0x1F) * 255 / 31;
-                b = ((value >> 1) & 0x1F) * 255 / 31;
-                a = (value & 1) != 0 ? 255 : 0;
-            } else if (format == kGeFormat4444) {
-                const u16 value = readLE16(row + x * 2);
-                r = ((value >> 12) & 0xF) * 17;
-                g = ((value >> 8) & 0xF) * 17;
-                b = ((value >> 4) & 0xF) * 17;
-                a = (value & 0xF) * 17;
-            } else {
-                const u32 value = readLE32(row + x * 4);
-                r = value & 0xFF;
-                g = (value >> 8) & 0xFF;
-                b = (value >> 16) & 0xFF;
-                a = (value >> 24) & 0xFF;
-            }
+            decodePixelRgba(row + static_cast<size_t>(x) * bytesPerPixel, format,
+                            &r, &g, &b, &a);
             destination[x * 4 + 0] = static_cast<u8>(r);
             destination[x * 4 + 1] = static_cast<u8>(g);
             destination[x * 4 + 2] = static_cast<u8>(b);
             destination[x * 4 + 3] = static_cast<u8>(a);
-            if (destination[x * 4 + 0] != 0 || destination[x * 4 + 1] != 0 ||
-                destination[x * 4 + 2] != 0) {
+            if (r != 0 || g != 0 || b != 0) {
                 ++nonBlackPixels;
             }
         }
     }
     lastNonBlackPixels_ = nonBlackPixels;
+
+    const bool sameBuffer = (displayFramebuffer_ == framebufferAddress_ &&
+                             displayStride_ == framebufferWidth_ &&
+                             displayFormat_ == framebufferFormat_);
+    if (source == 1) {
+        lastDisplayNonBlackPixels_ = nonBlackPixels;
+        lastRenderNonBlackPixels_ =
+            sameBuffer ? nonBlackPixels
+                       : countNonBlackPixelsInBuffer(memory_, framebufferAddress_,
+                                                     framebufferWidth_,
+                                                     framebufferFormat_, width,
+                                                     height);
+    } else {
+        lastRenderNonBlackPixels_ = nonBlackPixels;
+        lastDisplayNonBlackPixels_ =
+            sameBuffer ? nonBlackPixels
+                       : countNonBlackPixelsInBuffer(memory_, displayFramebuffer_,
+                                                     displayStride_, displayFormat_,
+                                                     width, height);
+    }
 }
 
 // The part of the engine that reads the list and draws into the VRAM.
@@ -619,10 +742,12 @@ class GeListRunner {
     Layout layout_;
     // The framebuffer the list draws into.
     u8 *pixels_ = nullptr;
+    size_t fbRemainingBytes_ = 0;
     u32 stride_ = 0;
     u32 format_ = kGeFormat8888;
     u32 bytesPerPixel_ = 4;
     u16 *depth_ = nullptr;
+    size_t depthRemainingBytes_ = 0;
     u32 depthStride_ = 0;
     // The list's own state for the CALL and RET commands.
     std::vector<u32> *stack_ = nullptr;
@@ -910,25 +1035,47 @@ Color GeListRunner::sampleTexture(float u, float v) const {
 
     const bool repeatU = (owner_.textures_[0].wrap & 1) == 0;
     const bool repeatV = ((owner_.textures_[0].wrap >> 8) & 1) == 0;
-    auto wrap = [](float value, u32 limit, bool repeat) -> float {
+    auto wrap = [](float value, bool repeat) -> float {
         if (repeat) {
-            value = std::fmod(value, static_cast<float>(limit));
+            value = std::fmod(value, 1.0f);
             if (value < 0.0f) {
-                value += static_cast<float>(limit);
+                value += 1.0f;
             }
             return value;
         }
-        return std::min(std::max(value, 0.0f), static_cast<float>(limit - 1));
+        return std::min(std::max(value, 0.0f), 1.0f);
+    };
+    auto wrapCoord = [](int coord, u32 limit, bool repeat) -> u32 {
+        if (repeat) {
+            int wrapped = coord % static_cast<int>(limit);
+            if (wrapped < 0) {
+                wrapped += static_cast<int>(limit);
+            }
+            return static_cast<u32>(wrapped);
+        }
+        if (coord < 0) {
+            return 0;
+        }
+        if (static_cast<u32>(coord) >= limit) {
+            return limit - 1;
+        }
+        return static_cast<u32>(coord);
     };
 
-    const float texelU = wrap(u, width, repeatU) * static_cast<float>(width);
-    const float texelV = wrap(v, height, repeatV) * static_cast<float>(height);
+    const float texelU = wrap(u, repeatU) * static_cast<float>(width);
+    const float texelV = wrap(v, repeatV) * static_cast<float>(height);
 
     const bool linear = (texture.filter & 1) != 0;
-    const u32 x0 = static_cast<u32>(std::floor(texelU));
-    const u32 y0 = static_cast<u32>(std::floor(texelV));
-    const float fractionU = texelU - static_cast<float>(x0);
-    const float fractionV = texelV - static_cast<float>(y0);
+    const float floorU = std::floor(texelU);
+    const float floorV = std::floor(texelV);
+    const int rawX0 = static_cast<int>(floorU);
+    const int rawY0 = static_cast<int>(floorV);
+    const u32 x0 = wrapCoord(rawX0, width, repeatU);
+    const u32 y0 = wrapCoord(rawY0, height, repeatV);
+    const u32 x1 = wrapCoord(rawX0 + 1, width, repeatU);
+    const u32 y1 = wrapCoord(rawY0 + 1, height, repeatV);
+    const float fractionU = texelU - floorU;
+    const float fractionV = texelV - floorV;
 
     auto texel = [&](u32 x, u32 y) -> Color {
         Color result;
@@ -939,72 +1086,56 @@ Color GeListRunner::sampleTexture(float u, float v) const {
         if (x >= width || y >= height) {
             return result;
         }
+        if (format == kGeFormatClut4) {
+            // Two texels share a byte: low nibble for even x, high for odd x.
+            const u8 *packed =
+                memory_.hostPointer(textureAddress + y * rowBytes + x / 2);
+            if (packed == nullptr) {
+                return result;
+            }
+            const u32 index = (packed[0] >> ((x & 1) * 4)) & 0xFu;
+            return paletteColor(index);
+        }
         u32 address = textureAddress + y * rowBytes;
-        if (format < 4) {
+        if (format == kGeFormat565 || format == kGeFormat5551 ||
+            format == kGeFormat4444 || format == kGeFormatClut16) {
             address += x * 2;
-        } else if (format == kGeFormat8888) {
+        } else if (format == kGeFormat8888 || format == kGeFormatClut32) {
             address += x * 4;
-        } else {
+        } else if (format == kGeFormatClut8) {
             address += x;
         }
         const u8 *bytes = memory_.hostPointer(address);
         if (bytes == nullptr) {
             return result;
         }
-        if (format == kGeFormat565) {
-            const u16 value = readLE16(bytes);
-            result.r = ((value >> 11) & 0x1F) * (1.0f / 31.0f);
-            result.g = ((value >> 5) & 0x3F) * (1.0f / 63.0f);
-            result.b = (value & 0x1F) * (1.0f / 31.0f);
-        } else if (format == kGeFormat5551) {
-            const u16 value = readLE16(bytes);
-            result.r = ((value >> 11) & 0x1F) * (1.0f / 31.0f);
-            result.g = ((value >> 6) & 0x1F) * (1.0f / 31.0f);
-            result.b = ((value >> 1) & 0x1F) * (1.0f / 31.0f);
-            result.a = (value & 1) != 0 ? 1.0f : 0.0f;
-        } else if (format == kGeFormat4444) {
-            const u16 value = readLE16(bytes);
-            result.r = ((value >> 12) & 0xF) * (1.0f / 15.0f);
-            result.g = ((value >> 8) & 0xF) * (1.0f / 15.0f);
-            result.b = ((value >> 4) & 0xF) * (1.0f / 15.0f);
-            result.a = (value & 0xF) * (1.0f / 15.0f);
-        } else if (format == kGeFormat8888) {
-            const u32 value = readLE32(bytes);
-            result.r = (value & 0xFF) * (1.0f / 255.0f);
-            result.g = ((value >> 8) & 0xFF) * (1.0f / 255.0f);
-            result.b = ((value >> 16) & 0xFF) * (1.0f / 255.0f);
-            result.a = ((value >> 24) & 0xFF) * (1.0f / 255.0f);
-        } else {
-            // The palette formats hold an index into the colour lookup
-            // table, and the table gives the colour.
-            u32 index = 0;
-            if (format == kGeFormatClut4) {
-                // Two texels share a byte.
-                const u8 *packed = memory_.hostPointer(
-                    textureAddress + y * rowBytes + x / 2);
-                if (packed == nullptr) {
-                    return result;
-                }
-                index = (packed[x & 1] >> ((x & 1) * 4)) & 0xF;
-            } else if (format == kGeFormatClut8) {
-                index = bytes[0];
-            } else if (format == kGeFormatClut16) {
-                index = readLE16(bytes);
-            } else {
-                index = readLE32(bytes);
-            }
-            return paletteColor(index);
+        if (format <= kGeFormat8888) {
+            u32 r = 0, g = 0, b = 0, a = 255;
+            decodePixelRgba(bytes, format, &r, &g, &b, &a);
+            result.r = r * (1.0f / 255.0f);
+            result.g = g * (1.0f / 255.0f);
+            result.b = b * (1.0f / 255.0f);
+            result.a = a * (1.0f / 255.0f);
+            return result;
         }
-        return result;
+        u32 index = 0;
+        if (format == kGeFormatClut8) {
+            index = bytes[0];
+        } else if (format == kGeFormatClut16) {
+            index = readLE16(bytes);
+        } else {
+            index = readLE32(bytes);
+        }
+        return paletteColor(index);
     };
 
     const Color c00 = texel(x0, y0);
     if (!linear) {
         return c00;
     }
-    const Color c10 = texel(x0 + 1, y0);
-    const Color c01 = texel(x0, y0 + 1);
-    const Color c11 = texel(x0 + 1, y0 + 1);
+    const Color c10 = texel(x1, y0);
+    const Color c01 = texel(x0, y1);
+    const Color c11 = texel(x1, y1);
     auto mix = [&](float a, float b, float t) { return a + (b - a) * t; };
     Color result;
     result.r = mix(mix(c00.r, c10.r, fractionU), mix(c01.r, c11.r, fractionU),
@@ -1026,12 +1157,7 @@ Color GeListRunner::paletteColor(u32 index) const {
         (owner_.clutAddress_ & 0x00FFFFF0u) |
         ((owner_.clutAddressUpper_ << 8) & 0x0F000000u);
     const u32 format = owner_.clutFormat_ & 3;
-    u32 entrySize = 4;
-    if (format == 0) {
-        entrySize = 2;
-    } else if (format == 1 || format == 2) {
-        entrySize = 2;
-    }
+    const u32 entrySize = format == kGeFormat8888 ? 4 : 2;
     const u8 *bytes = memory_.hostPointer(address + index * entrySize);
     Color color;
     color.r = 0.0f;
@@ -1041,34 +1167,12 @@ Color GeListRunner::paletteColor(u32 index) const {
     if (bytes == nullptr) {
         return color;
     }
-    if (format == 0) {
-        // BGR 5650.
-        const u16 value = readLE16(bytes);
-        color.r = ((value >> 11) & 0x1F) * (1.0f / 31.0f);
-        color.g = ((value >> 5) & 0x3F) * (1.0f / 63.0f);
-        color.b = (value & 0x1F) * (1.0f / 31.0f);
-    } else if (format == 1) {
-        // ABGR 1555.
-        const u16 value = readLE16(bytes);
-        color.r = ((value >> 10) & 0x1F) * (1.0f / 31.0f);
-        color.g = ((value >> 5) & 0x1F) * (1.0f / 31.0f);
-        color.b = (value & 0x1F) * (1.0f / 31.0f);
-        color.a = (value & 0x8000) != 0 ? 1.0f : 0.0f;
-    } else if (format == 2) {
-        // ABGR 4444.
-        const u16 value = readLE16(bytes);
-        color.r = ((value >> 12) & 0xF) * (1.0f / 15.0f);
-        color.g = ((value >> 8) & 0xF) * (1.0f / 15.0f);
-        color.b = ((value >> 4) & 0xF) * (1.0f / 15.0f);
-        color.a = (value & 0xF) * (1.0f / 15.0f);
-    } else {
-        // ABGR 8888.
-        const u32 value = readLE32(bytes);
-        color.r = (value & 0xFF) * (1.0f / 255.0f);
-        color.g = ((value >> 8) & 0xFF) * (1.0f / 255.0f);
-        color.b = ((value >> 16) & 0xFF) * (1.0f / 255.0f);
-        color.a = ((value >> 24) & 0xFF) * (1.0f / 255.0f);
-    }
+    u32 r = 0, g = 0, b = 0, a = 255;
+    decodePixelRgba(bytes, format, &r, &g, &b, &a);
+    color.r = r * (1.0f / 255.0f);
+    color.g = g * (1.0f / 255.0f);
+    color.b = b * (1.0f / 255.0f);
+    color.a = a * (1.0f / 255.0f);
     return color;
 }
 
@@ -1118,27 +1222,27 @@ Color GeListRunner::shade(const Vertex &vertex, float u, float v) const {
 }
 
 void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
-    if (pixels_ == nullptr) {
+    if (pixels_ == nullptr || stride_ == 0 || bytesPerPixel_ == 0) {
         return;
     }
-    if (x < static_cast<int>(owner_.scissorX1_) ||
+    if (x < 0 || y < 0 ||
+        x < static_cast<int>(owner_.scissorX1_) ||
         x > static_cast<int>(owner_.scissorX2_) ||
         y < static_cast<int>(owner_.scissorY1_) ||
         y > static_cast<int>(owner_.scissorY2_)) {
         return;
     }
 
-    // Clip to the visible display area so that off-screen geometry cannot
-    // write into video memory outside the framebuffer. pixels_ may point to
-    // either of the two double-buffered scanout regions in VRAM, so the
-    // absolute row is pixels_row + y and the visible range is
-    // [pixels_row, pixels_row + displayHeight).
-    u32 pixels_offset = static_cast<u32>(
-        pixels_ - memory_.hostPointer(Memory::kVramBase));
-    u32 pixels_row = pixels_offset / (stride_ * bytesPerPixel_);
-    u32 absolute_row = pixels_row + static_cast<u32>(y);
-    if (x < 0 || x >= static_cast<int>(owner_.displayWidth_) ||
-        absolute_row >= pixels_row + owner_.displayHeight_) {
+    // Clip to the visible display area and mapped framebuffer bounds so that
+    // off-screen geometry cannot write outside the active framebuffer.
+    if (x >= static_cast<int>(owner_.displayWidth_) ||
+        y >= static_cast<int>(owner_.displayHeight_)) {
+        return;
+    }
+    const size_t pixelOffset =
+        (static_cast<size_t>(y) * stride_ + static_cast<size_t>(x)) *
+        bytesPerPixel_;
+    if (pixelOffset + bytesPerPixel_ > fbRemainingBytes_) {
         return;
     }
 
@@ -1166,7 +1270,7 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
         }
     }
 
-    u8 *pixel = pixels_ + (static_cast<size_t>(y) * stride_ + x) * bytesPerPixel_;
+    u8 *pixel = pixels_ + pixelOffset;
     u32 destinationR = 0;
     u32 destinationG = 0;
     u32 destinationB = 0;
@@ -1185,30 +1289,8 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
         return;
     }
 
-    if (format_ == kGeFormat565) {
-        const u16 value = readLE16(pixel);
-        destinationR = ((value >> 11) & 0x1F) * 255 / 31;
-        destinationG = ((value >> 5) & 0x3F) * 255 / 63;
-        destinationB = (value & 0x1F) * 255 / 31;
-    } else if (format_ == kGeFormat5551) {
-        const u16 value = readLE16(pixel);
-        destinationR = ((value >> 11) & 0x1F) * 255 / 31;
-        destinationG = ((value >> 6) & 0x1F) * 255 / 63;
-        destinationB = ((value >> 1) & 0x1F) * 255 / 31;
-        destinationA = (value & 1) != 0 ? 255 : 0;
-    } else if (format_ == kGeFormat4444) {
-        const u16 value = readLE16(pixel);
-        destinationR = ((value >> 12) & 0xF) * 17;
-        destinationG = ((value >> 8) & 0xF) * 17;
-        destinationB = ((value >> 4) & 0xF) * 17;
-        destinationA = (value & 0xF) * 17;
-    } else {
-        const u32 value = readLE32(pixel);
-        destinationR = value & 0xFF;
-        destinationG = (value >> 8) & 0xFF;
-        destinationB = (value >> 16) & 0xFF;
-        destinationA = (value >> 24) & 0xFF;
-    }
+    decodePixelRgba(pixel, format_, &destinationR, &destinationG, &destinationB,
+                    &destinationA);
 
     const u32 sourceR = static_cast<u32>(color.r * 255.0f + 0.5f);
     const u32 sourceG = static_cast<u32>(color.g * 255.0f + 0.5f);
@@ -1216,10 +1298,16 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
     const u32 sourceA = static_cast<u32>(color.a * 255.0f + 0.5f);
 
     // The depth test.
-    if (owner_.zTestEnabled_ && depth_ != nullptr && !owner_.clearModeOn()) {
+    if (owner_.zTestEnabled_ && depth_ != nullptr && depthStride_ > 0 &&
+        !owner_.clearModeOn()) {
+        const size_t depthIndex =
+            static_cast<size_t>(y) * depthStride_ + static_cast<size_t>(x);
+        if ((depthIndex + 1) * sizeof(u16) > depthRemainingBytes_) {
+            return;
+        }
         const u32 depthValue = static_cast<u32>(std::min(std::max(depth, 0.0f), 65535.0f));
         const u32 function = owner_.zTest_ & 0x7;
-        const u16 stored = depth_[static_cast<size_t>(y) * depthStride_ + x];
+        const u16 stored = depth_[depthIndex];
         bool pass = false;
         switch (function) {
         case kGeNever: pass = false; break;
@@ -1235,8 +1323,7 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
         if (!pass) {
             return;
         }
-        depth_[static_cast<size_t>(y) * depthStride_ + x] =
-            static_cast<u16>(depthValue);
+        depth_[depthIndex] = static_cast<u16>(depthValue);
     }
 
     u32 resultR = sourceR;
@@ -1393,30 +1480,11 @@ void GeListRunner::writePixel(int x, int y, const Color &color, float depth) {
         resultA = sourceA;
     }
 
-    if (format_ == kGeFormat565) {
-        const u16 value = static_cast<u16>(((resultR >> 3) << 11) |
-                                           ((resultG >> 2) << 5) | (resultB >> 3));
-        pixel[0] = static_cast<u8>(value & 0xFF);
-        pixel[1] = static_cast<u8>(value >> 8);
-    } else if (format_ == kGeFormat5551) {
-        const u16 value = static_cast<u16>(((resultR >> 3) << 11) |
-                                           ((resultG >> 3) << 6) |
-                                           ((resultB >> 3) << 1) | (resultA >= 128 ? 1 : 0));
-        pixel[0] = static_cast<u8>(value & 0xFF);
-        pixel[1] = static_cast<u8>(value >> 8);
-    } else if (format_ == kGeFormat4444) {
-        const u16 value = static_cast<u16>(((resultR >> 4) << 12) |
-                                           ((resultG >> 4) << 8) |
-                                           ((resultB >> 4) << 4) | (resultA >> 4));
-        pixel[0] = static_cast<u8>(value & 0xFF);
-        pixel[1] = static_cast<u8>(value >> 8);
-    } else {
-        const u32 value = resultR | (resultG << 8) | (resultB << 16) | (resultA << 24);
-        pixel[0] = static_cast<u8>(value & 0xFF);
-        pixel[1] = static_cast<u8>((value >> 8) & 0xFF);
-        pixel[2] = static_cast<u8>((value >> 16) & 0xFF);
-        pixel[3] = static_cast<u8>((value >> 24) & 0xFF);
-    }
+    resultR = std::min<u32>(resultR, 255u);
+    resultG = std::min<u32>(resultG, 255u);
+    resultB = std::min<u32>(resultB, 255u);
+    resultA = std::min<u32>(resultA, 255u);
+    packPixelRgba(pixel, format_, resultR, resultG, resultB, resultA);
     ++owner_.pixelCount_;
     if (resultR != 0 || resultG != 0 || resultB != 0) {
         ++owner_.brightPixelCount_;
@@ -1889,6 +1957,17 @@ void GeListRunner::draw(u32 primitive, u32 count) {
         }
     }
 
+    auto emitTriangle = [&](const Vertex &v0, const Vertex &v1, const Vertex &v2) {
+        // Through-mode vertices are already in screen space and do not have
+        // valid NDC coordinates; routing them through clipAndDrawTriangle
+        // collapses every vertex to (0, 0, 0).
+        if (layout_.through) {
+            drawTriangle(v0, v1, v2);
+        } else {
+            clipAndDrawTriangle(v0, v1, v2);
+        }
+    };
+
     switch (primitive) {
     case kGePrimPoints:        for (const Vertex &vertex : vertices) {
             drawPoint(vertex);
@@ -1905,25 +1984,24 @@ void GeListRunner::draw(u32 primitive, u32 count) {
         break;
     case kGePrimTriangles:
         for (size_t index = 0; index + 2 < vertices.size(); index += 3) {
-            clipAndDrawTriangle(vertices[index], vertices[index + 1],
-                                vertices[index + 2]);
+            emitTriangle(vertices[index], vertices[index + 1],
+                         vertices[index + 2]);
         }
         break;
     case kGePrimTriangleStrip:
         for (size_t index = 0; index + 2 < vertices.size(); ++index) {
             if ((index & 1) != 0) {
-                clipAndDrawTriangle(vertices[index + 1], vertices[index],
-                                    vertices[index + 2]);
+                emitTriangle(vertices[index + 1], vertices[index],
+                             vertices[index + 2]);
             } else {
-                clipAndDrawTriangle(vertices[index], vertices[index + 1],
-                                    vertices[index + 2]);
+                emitTriangle(vertices[index], vertices[index + 1],
+                             vertices[index + 2]);
             }
         }
         break;
     case kGePrimTriangleFan:
         for (size_t index = 1; index + 1 < vertices.size(); ++index) {
-            clipAndDrawTriangle(vertices[0], vertices[index],
-                                vertices[index + 1]);
+            emitTriangle(vertices[0], vertices[index], vertices[index + 1]);
         }
         break;
     case kGePrimRectangles:
@@ -1959,12 +2037,18 @@ void GeListRunner::run(u32 startPc, u32 stopPc, std::vector<u32> *stack,
     pixels_ = owner_.framebufferAddress_ != 0
                   ? memory_.hostPointer(owner_.framebufferAddress_)
                   : nullptr;
+    fbRemainingBytes_ = pixels_ != nullptr
+                            ? remainingRegionBytes(memory_, owner_.framebufferAddress_)
+                            : 0;
     stride_ = owner_.framebufferWidth_;
     format_ = owner_.framebufferFormat_;
     bytesPerPixel_ = format_ < 3 ? 2 : 4;
     depth_ = owner_.zbufferAddress_ != 0
                  ? reinterpret_cast<u16 *>(memory_.hostPointer(owner_.zbufferAddress_))
                  : nullptr;
+    depthRemainingBytes_ = depth_ != nullptr
+                               ? remainingRegionBytes(memory_, owner_.zbufferAddress_)
+                               : 0;
     depthStride_ = owner_.zbufferWidth_;
 
     if (trace_) {
@@ -2274,6 +2358,10 @@ void GeListRunner::run(u32 startPc, u32 stopPc, std::vector<u32> *stack,
             pixels_ = owner_.framebufferAddress_ != 0
                           ? memory_.hostPointer(owner_.framebufferAddress_)
                           : nullptr;
+            fbRemainingBytes_ =
+                pixels_ != nullptr
+                    ? remainingRegionBytes(memory_, owner_.framebufferAddress_)
+                    : 0;
             break;
         case kGeFrameBufferWidth:
             owner_.framebufferWidth_ = data & 0x000007FCu;
@@ -2285,6 +2373,10 @@ void GeListRunner::run(u32 startPc, u32 stopPc, std::vector<u32> *stack,
                          ? reinterpret_cast<u16 *>(
                                memory_.hostPointer(owner_.zbufferAddress_))
                          : nullptr;
+            depthRemainingBytes_ =
+                depth_ != nullptr
+                    ? remainingRegionBytes(memory_, owner_.zbufferAddress_)
+                    : 0;
             break;
         case kGeZBufferWidth:
             owner_.zbufferWidth_ = data & 0x000007FCu;
@@ -2559,6 +2651,16 @@ u32 GeContext::drawSyncState() const {
                                      : kGeListStateDrawing;
     }
     return kGeListStateCompleted;
+}
+
+u32 GeContext::stalledListCount() const {
+    u32 count = 0;
+    for (const DisplayList &list : lists_) {
+        if (list.state == kGeListStalled) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 void GeContext::completeList(int id) {

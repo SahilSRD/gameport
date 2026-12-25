@@ -322,6 +322,7 @@ void apiExitThread(Cpu &cpu, HleContext &context) {
     if (context.currentThread != nullptr) {
         context.currentThread->state = HleThread::kTerminated;
         context.currentThread->exitStatus = status;
+        context.wakeThreadWaiters(context.currentThread->id);
     }
     returnValue(cpu, kPspOk);
     if (!context.scheduleNext()) {
@@ -340,10 +341,12 @@ void apiTerminateThread(Cpu &cpu, HleContext &context) {
         if (thread->id == id) {
             thread->state = HleThread::kTerminated;
             thread->exitStatus = status;
+            context.wakeThreadWaiters(thread->id);
             break;
         }
     }
     returnValue(cpu, kPspOk);
+    context.reschedule();
 }
 
 void apiTerminateDeleteThread(Cpu &cpu, HleContext &context) {
@@ -408,7 +411,6 @@ void apiWaitThreadEnd(Cpu &cpu, HleContext &context) {
     // sceKernelWaitThreadEnd(thread, timeout).
     const u32 threadId = argument(cpu, 0);
     const u32 timeoutAddress = argument(cpu, 1);
-    (void)timeoutAddress;
 
     HleThread *thread = findThread(context, threadId);
     if (thread == nullptr) {
@@ -421,18 +423,27 @@ void apiWaitThreadEnd(Cpu &cpu, HleContext &context) {
         return;
     }
 
+    // Wake time: NULL or 0xFFFFFFFF waits forever; otherwise timeout is µs.
+    u32 timeout = 0xFFFFFFFFu;
+    bool haveTimeout = false;
+    if (timeoutAddress != 0 && context.memory != nullptr &&
+        context.memory->mapped(timeoutAddress)) {
+        timeout = context.memory->read32(timeoutAddress);
+        haveTimeout = true;
+    }
+    if (haveTimeout && timeout == 0) {
+        returnValue(cpu, kPspErrorWaitTimeout);
+        return;
+    }
+
     // The current thread waits for the target thread to finish.
     if (context.currentThread != nullptr) {
         context.currentThread->state = HleThread::kWaiting;
-        // Wake time: if timeout is 0xFFFFFFFF, wait forever.
-        u32 timeout = 0xFFFFFFFFu;
-        if (timeoutAddress != 0 && context.memory != nullptr &&
-            context.memory->mapped(timeoutAddress)) {
-            timeout = context.memory->read32(timeoutAddress);
-        }
+        context.currentThread->waitingOnThreadId = threadId;
         context.currentThread->wakeTime =
-            timeout == 0xFFFFFFFFu ? UINT64_MAX
-            : context.clock + (static_cast<u64>(timeout) + 999) / 1000;
+            timeout == 0xFFFFFFFFu
+                ? UINT64_MAX
+                : context.clock + (static_cast<u64>(timeout) + 999) / 1000;
     }
     returnValue(cpu, kPspOk);
     if (!context.scheduleNext()) {
@@ -610,6 +621,7 @@ void apiGetModuleIdByAddress(Cpu &cpu, HleContext &context) {
     // Return the main module ID (0x1000) for any address in the module range.
     if (address >= 0x08800000 && address < 0x08C00000) {
         returnValue(cpu, 0x1000);
+        return;
     }
     returnValue(cpu, kPspErrorNotFound);
 }
@@ -725,22 +737,46 @@ void apiChangeThreadPriority(Cpu &cpu, HleContext &context) {
 void apiWaitSema(Cpu &cpu, HleContext &context) {
     const u32 id = argument(cpu, 0);
     const s32 value = static_cast<s32>(argument(cpu, 1));
-    const u32 timeout = argument(cpu, 2);
+    const u32 timeoutAddress = argument(cpu, 2);
+    HleSemaphore *found = nullptr;
     for (HleSemaphore &semaphore : context.semaphores) {
         if (semaphore.id == id) {
-            if (semaphore.count >= value) {
-                semaphore.count -= value;
-                returnValue(cpu, kPspOk);
-                return;
-            }
-            semaphore.count = 0;
-            semaphore.waiting.push_back(context.currentThread);
+            found = &semaphore;
+            break;
         }
     }
+    if (found == nullptr) {
+        returnValue(cpu, kPspErrorInvalidHandle);
+        return;
+    }
+    if (found->count >= value) {
+        found->count -= value;
+        returnValue(cpu, kPspOk);
+        return;
+    }
+
+    // timeout is a SceUInt* in microseconds (NULL or 0xFFFFFFFF waits forever).
+    u32 timeout = 0xFFFFFFFFu;
+    bool haveTimeout = false;
+    if (timeoutAddress != 0 && timeoutAddress != 0xFFFFFFFFu &&
+        context.memory != nullptr && context.memory->mapped(timeoutAddress)) {
+        timeout = context.memory->read32(timeoutAddress);
+        haveTimeout = true;
+    }
+    if (haveTimeout && timeout == 0) {
+        returnValue(cpu, kPspErrorWaitTimeout);
+        return;
+    }
+
+    found->count = 0;
+    found->waiting.push_back(context.currentThread);
     if (context.currentThread != nullptr) {
         context.currentThread->state = HleThread::kWaiting;
+        context.currentThread->waitingOnSema = true;
         context.currentThread->wakeTime =
-            timeout == 0xFFFFFFFFu ? UINT64_MAX : context.clock + timeout;
+            timeout == 0xFFFFFFFFu
+                ? UINT64_MAX
+                : context.clock + (static_cast<u64>(timeout) + 999) / 1000;
     }
     returnValue(cpu, kPspOk);
     if (!context.scheduleNext()) {
@@ -751,19 +787,29 @@ void apiWaitSema(Cpu &cpu, HleContext &context) {
 void apiSignalSema(Cpu &cpu, HleContext &context) {
     const u32 id = argument(cpu, 0);
     const s32 value = static_cast<s32>(argument(cpu, 1));
+    bool woke = false;
     for (HleSemaphore &semaphore : context.semaphores) {
         if (semaphore.id == id) {
             semaphore.count += value;
-            for (HleThread *thread : semaphore.waiting) {
+            for (size_t i = 0; i < semaphore.waiting.size();) {
+                HleThread *thread = semaphore.waiting[i];
                 if (thread != nullptr && thread->state == HleThread::kWaiting) {
+                    thread->waitingOnSema = false;
+                    thread->wakeTime = 0;
                     thread->state = HleThread::kRunnable;
+                    semaphore.waiting.erase(semaphore.waiting.begin() + i);
+                    woke = true;
                     break;
                 }
+                semaphore.waiting.erase(semaphore.waiting.begin() + i);
             }
             break;
         }
     }
     returnValue(cpu, kPspOk);
+    if (woke) {
+        context.reschedule();
+    }
 }
 
 void apiPollSema(Cpu &cpu, HleContext &context) {

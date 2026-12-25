@@ -320,12 +320,16 @@ void apiCtrlSetSamplingMode(Cpu &cpu, HleContext &context) {
 }
 
 void apiCtrlReadBufferPositive(Cpu &cpu, HleContext &context) {
-    (void)context;
     const u32 address = argument(cpu, 0);
     const u32 count = argument(cpu, 1);
-    // The port has no analog pad, so the buffer is filled with zeroes.
+    // SceCtrlData is 16 bytes: TimeStamp (4), Buttons (4), Lx (1), Ly (1), Rsrv (6).
+    constexpr u32 kSceCtrlDataSize = 16;
+    // The port does not wire touch/gamepad input to sceCtrl yet, so clear all records.
     if (context.memory != nullptr && address != 0 && count > 0) {
-        context.memory->fill(address, 0, count);
+        const u64 byteCount = static_cast<u64>(count) * kSceCtrlDataSize;
+        if (byteCount <= 0x10000u) {
+            context.memory->fill(address, 0, static_cast<u32>(byteCount));
+        }
     }
     returnValue(cpu, kPspOk);
 }
