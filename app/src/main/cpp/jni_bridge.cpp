@@ -241,4 +241,118 @@ JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeDisplaySetModeCalls(
     return static_cast<jint>(gameport::engine().displaySetModeCalls());
 }
 
+JNIEXPORT jlong JNICALL Java_com_gameport_MainActivity_nativeGeDraws(JNIEnv *env,
+                                                                      jobject /* thiz */) {
+    (void)env;
+    return static_cast<jlong>(gameport::engine().geDrawCount());
+}
+
+JNIEXPORT jlong JNICALL Java_com_gameport_MainActivity_nativeGeUnknown(JNIEnv *env,
+                                                                        jobject /* thiz */) {
+    (void)env;
+    return static_cast<jlong>(gameport::engine().geUnknownCount());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeGeStalledLists(JNIEnv *env,
+                                                                           jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().geStalledListCount());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeDisplayFramebuffer(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().displayFramebuffer());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeRenderFramebuffer(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().renderFramebuffer());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeRenderStride(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().renderFramebufferStride());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeDisplayNonBlackPixels(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().lastDisplayNonBlackPixels());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeRenderNonBlackPixels(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().lastRenderNonBlackPixels());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeReadSource(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().lastReadSource());
+}
+
+JNIEXPORT jlong JNICALL Java_com_gameport_MainActivity_nativeInstructions(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jlong>(gameport::engine().instructionsExecuted());
+}
+
+JNIEXPORT jlong JNICALL Java_com_gameport_MainActivity_nativeClockMs(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jlong>(gameport::engine().clockMs());
+}
+
+JNIEXPORT jlong JNICALL Java_com_gameport_MainActivity_nativeGuestBudget(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jlong>(gameport::engine().guestBudget());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeThreadCount(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().threadCount());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeRunnableThreads(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().runnableThreadCount());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeSleepingThreads(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().sleepingThreadCount());
+}
+
+JNIEXPORT jint JNICALL Java_com_gameport_MainActivity_nativeWaitingThreads(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jint>(gameport::engine().waitingThreadCount());
+}
+
+JNIEXPORT jstring JNICALL Java_com_gameport_MainActivity_nativeTopApiCall(
+    JNIEnv *env, jobject /* thiz */) {
+    const std::string top = gameport::engine().topApiCall();
+    return env->NewStringUTF(top.c_str());
+}
+
+JNIEXPORT jlong JNICALL Java_com_gameport_MainActivity_nativeEbootSize(
+    JNIEnv *env, jobject /* thiz */) {
+    (void)env;
+    return static_cast<jlong>(gameport::engine().ebootSize());
+}
+
+JNIEXPORT jstring JNICALL Java_com_gameport_MainActivity_nativeEbootPatchBytes(
+    JNIEnv *env, jobject /* thiz */) {
+    const std::string &bytes = gameport::engine().ebootPatchBytes();
+    return env->NewStringUTF(bytes.empty() ? "none" : bytes.c_str());
+}
+
 } // extern "C"

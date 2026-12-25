@@ -213,6 +213,10 @@ struct HleThread {
     // Set while the thread waits on an event flag. The scheduler takes the
     // thread off the flag's waiting list when its timeout expires.
     bool waitingOnEventFlag = false;
+    // Set while the thread waits on a semaphore.
+    bool waitingOnSema = false;
+    // Non-zero while the thread waits for another thread to end.
+    u32 waitingOnThreadId = 0;
     ThreadState cpuState;
 };
 
@@ -444,7 +448,13 @@ struct HleContext {
     // Takes a thread off the waiting list of the event flag it waits on.
     void removeEventFlagWaiter(HleThread &thread);
 
-    // Wakes up any sleeping threads whose wakeTime has passed, without
+    // Takes a thread off the waiting list of any semaphore it waits on.
+    void removeSemaphoreWaiter(HleThread &thread);
+
+    // Wakes any thread blocked in sceKernelWaitThreadEnd on `threadId`.
+    void wakeThreadWaiters(u32 threadId);
+
+    // Wakes up any sleeping or waiting threads whose wakeTime has passed, without
     // switching away from the current thread. Called periodically to advance
     // virtual time when the current thread runs for a long slice.
     void wakeExpiredThreads();

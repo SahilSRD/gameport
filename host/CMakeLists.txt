@@ -56,3 +56,12 @@ add_executable(psp_game_test
 
 target_include_directories(psp_game_test PRIVATE ../app/src/main/cpp .)
 target_compile_options(psp_game_test PRIVATE -Wall -Wextra)
+
+add_executable(gameport_regression_tests
+    regression_tests.cpp
+    ../app/src/main/cpp/core/game_runtime.cpp
+    ${PSP_SOURCES}
+)
+
+target_include_directories(gameport_regression_tests PRIVATE ../app/src/main/cpp .)
+target_compile_options(gameport_regression_tests PRIVATE -Wall -Wextra)

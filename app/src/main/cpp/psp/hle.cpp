@@ -344,7 +344,8 @@ bool HleContext::scheduleNext(bool preempt) {
     for (int pass = 0; pass < 16; ++pass) {
         // Wake up the threads whose timeout has passed.
         for (const std::unique_ptr<HleThread> &thread : threads) {
-            if (thread->state != HleThread::kSleeping ||
+            if ((thread->state != HleThread::kSleeping &&
+                 thread->state != HleThread::kWaiting) ||
                 thread->wakeTime > clock) {
                 continue;
             }
@@ -353,6 +354,17 @@ bool HleContext::scheduleNext(bool preempt) {
                 // leaves the flag's waiting list and sees the error.
                 removeEventFlagWaiter(*thread);
                 thread->waitingOnEventFlag = false;
+                if (thread->hasState) {
+                    thread->cpuState.gpr[kRegV0] = kPspErrorWaitTimeout;
+                }
+            } else if (thread->waitingOnSema) {
+                removeSemaphoreWaiter(*thread);
+                thread->waitingOnSema = false;
+                if (thread->hasState) {
+                    thread->cpuState.gpr[kRegV0] = kPspErrorWaitTimeout;
+                }
+            } else if (thread->waitingOnThreadId != 0) {
+                thread->waitingOnThreadId = 0;
                 if (thread->hasState) {
                     thread->cpuState.gpr[kRegV0] = kPspErrorWaitTimeout;
                 }
@@ -376,7 +388,8 @@ bool HleContext::scheduleNext(bool preempt) {
             // Nothing can run. Move the clock to the next wake up.
             u64 earliest = UINT64_MAX;
             for (const std::unique_ptr<HleThread> &thread : threads) {
-                if (thread->state == HleThread::kSleeping &&
+                if ((thread->state == HleThread::kSleeping ||
+                     thread->state == HleThread::kWaiting) &&
                     thread->wakeTime < earliest) {
                     earliest = thread->wakeTime;
                 }
@@ -439,18 +452,58 @@ void HleContext::removeEventFlagWaiter(HleThread &thread) {
     }
 }
 
+void HleContext::removeSemaphoreWaiter(HleThread &thread) {
+    for (HleSemaphore &semaphore : semaphores) {
+        for (size_t i = 0; i < semaphore.waiting.size(); ++i) {
+            if (semaphore.waiting[i] == &thread) {
+                semaphore.waiting.erase(semaphore.waiting.begin() + i);
+                return;
+            }
+        }
+    }
+}
+
+void HleContext::wakeThreadWaiters(u32 threadId) {
+    if (threadId == 0) {
+        return;
+    }
+    for (const std::unique_ptr<HleThread> &thread : threads) {
+        if (thread->state == HleThread::kWaiting &&
+            thread->waitingOnThreadId == threadId) {
+            thread->waitingOnThreadId = 0;
+            thread->wakeTime = 0;
+            thread->state = HleThread::kRunnable;
+            if (thread->hasState) {
+                thread->cpuState.gpr[kRegV0] = kPspOk;
+            }
+        }
+    }
+}
+
 void HleContext::wakeExpiredThreads() {
     if (cpu == nullptr) {
         return;
     }
     for (const std::unique_ptr<HleThread> &thread : threads) {
-        if (thread->state != HleThread::kSleeping ||
+        if ((thread->state != HleThread::kSleeping &&
+             thread->state != HleThread::kWaiting) ||
             thread->wakeTime > clock) {
             continue;
         }
         if (thread->waitingOnEventFlag) {
             removeEventFlagWaiter(*thread);
             thread->waitingOnEventFlag = false;
+            if (thread->hasState) {
+                thread->cpuState.gpr[kRegV0] = kPspErrorWaitTimeout;
+            }
+        } else if (thread->waitingOnSema) {
+            removeSemaphoreWaiter(*thread);
+            thread->waitingOnSema = false;
+            if (thread->hasState) {
+                thread->cpuState.gpr[kRegV0] = kPspErrorWaitTimeout;
+            }
+        } else if (thread->waitingOnThreadId != 0) {
+            thread->waitingOnThreadId = 0;
             if (thread->hasState) {
                 thread->cpuState.gpr[kRegV0] = kPspErrorWaitTimeout;
             }

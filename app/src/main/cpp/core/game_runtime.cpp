@@ -91,6 +91,9 @@ bool GameRuntime::initialize(psp::HlePlatform *platform, const std::vector<uint8
     cpu_.setReg(psp::kRegSp, context_.currentThread->stackTop);
 
     ready_ = true;
+    instructions_ = 0;
+    clockRemainder_ = 0;
+    apiCallTotal_ = 0;
     error_.clear();
     GAMEPORT_LOG("the game is ready");
     return true;
@@ -105,10 +108,17 @@ void GameRuntime::runSlice(u64 instructions) {
 
     // Advance the virtual clock based on instructions executed.
     // PSP CPU runs at ~333 MHz = 333,000 instructions per millisecond.
+    // Keep the remainder so slices smaller than 333k (e.g. Android's adaptive
+    // guestBudget_) still advance virtual time smoothly instead of truncating to 0.
     constexpr u64 kInstructionsPerMs = 333000;
     if (executed > 0) {
-        context_.clock += executed / kInstructionsPerMs;
-        context_.wakeExpiredThreads();
+        const u64 total = clockRemainder_ + executed;
+        const u64 elapsedMs = total / kInstructionsPerMs;
+        clockRemainder_ = total % kInstructionsPerMs;
+        if (elapsedMs > 0) {
+            context_.clock += elapsedMs;
+            context_.wakeExpiredThreads();
+        }
     }
 
     u64 total = 0;
@@ -116,6 +126,53 @@ void GameRuntime::runSlice(u64 instructions) {
         total += entry.second;
     }
     apiCallTotal_ = total;
+}
+
+u32 GameRuntime::runnableThreadCount() const {
+    u32 count = 0;
+    for (const auto &thread : context_.threads) {
+        if (thread && thread->state == psp::HleThread::kRunnable) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+u32 GameRuntime::sleepingThreadCount() const {
+    u32 count = 0;
+    for (const auto &thread : context_.threads) {
+        if (thread && thread->state == psp::HleThread::kSleeping) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+u32 GameRuntime::waitingThreadCount() const {
+    u32 count = 0;
+    for (const auto &thread : context_.threads) {
+        if (thread && thread->state == psp::HleThread::kWaiting) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::string GameRuntime::topApiCall() const {
+    const std::string *bestName = nullptr;
+    u64 bestCount = 0;
+    for (const auto &entry : context_.callCounts) {
+        if (entry.second > bestCount) {
+            bestName = &entry.first;
+            bestCount = entry.second;
+        }
+    }
+    if (bestName == nullptr) {
+        return "none";
+    }
+    char buffer[128];
+    std::snprintf(buffer, sizeof(buffer), "%s=%" PRIu64, bestName->c_str(), bestCount);
+    return std::string(buffer);
 }
 
 void GameRuntime::readFramebuffer(std::vector<u8> *out) {
@@ -128,11 +185,14 @@ void GameRuntime::readFramebuffer(std::vector<u8> *out) {
 std::string GameRuntime::status() const {
     char buffer[256];
     std::snprintf(buffer, sizeof(buffer),
-                  "instructions=%" PRIu64 " api-calls=%" PRIu64 " threads=%zu "
-                  "display=%ux%u ge=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
-                  instructions_, apiCallTotal_, context_.threads.size(),
+                  "instructions=%" PRIu64 " clock=%" PRIu64 "ms api-calls=%" PRIu64
+                  " threads=%zu(r%u/s%u/w%u) display=%ux%u ge=%" PRIu64 "/%" PRIu64
+                  "/%" PRIu64 " stalled=%u",
+                  instructions_, context_.clock, apiCallTotal_,
+                  context_.threads.size(), runnableThreadCount(),
+                  sleepingThreadCount(), waitingThreadCount(),
                   ge_.displayWidth(), ge_.displayHeight(), ge_.commandCount(),
-                  ge_.drawCount(), ge_.unknownCount());
+                  ge_.drawCount(), ge_.unknownCount(), ge_.stalledListCount());
     return std::string(buffer);
 }
 

@@ -137,8 +137,13 @@ class GeContext {
     // Diagnostics from the most recent framebuffer read.
     u32 lastNonBlackPixels() const { return lastNonBlackPixels_; }
     u32 lastTotalPixels() const { return lastTotalPixels_; }
+    u32 lastDisplayNonBlackPixels() const { return lastDisplayNonBlackPixels_; }
+    u32 lastRenderNonBlackPixels() const { return lastRenderNonBlackPixels_; }
+    // 0 = none, 1 = display framebuffer, 2 = GE render target fallback.
+    u32 lastReadSource() const { return lastReadSource_; }
     bool lastReadHadAddress() const { return lastReadHadAddress_; }
     bool lastReadHadStride() const { return lastReadHadStride_; }
+    u32 stalledListCount() const;
 
     // Turns the pixel work of the rasteriser off. The display lists still
     // run and the draws are still counted, which lets a long run reach
@@ -313,6 +318,9 @@ class GeContext {
 
     mutable u32 lastNonBlackPixels_ = 0;
     mutable u32 lastTotalPixels_ = 0;
+    mutable u32 lastDisplayNonBlackPixels_ = 0;
+    mutable u32 lastRenderNonBlackPixels_ = 0;
+    mutable u32 lastReadSource_ = 0;
     mutable bool lastReadHadAddress_ = false;
     mutable bool lastReadHadStride_ = false;
     mutable u32 displaySetFrameBufCalls_ = 0;

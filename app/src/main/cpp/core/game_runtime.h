@@ -74,10 +74,24 @@ class GameRuntime {
     u32 geDisplayStride() const { return ge_.displayFramebufferStride(); }
     u64 geCommandCount() const { return ge_.commandCount(); }
     u64 geDrawCount() const { return ge_.drawCount(); }
+    u64 geUnknownCount() const { return ge_.unknownCount(); }
+    u32 geStalledListCount() const { return ge_.stalledListCount(); }
+    u32 displayFramebuffer() const { return ge_.displayFramebuffer(); }
+    u32 renderFramebuffer() const { return ge_.renderFramebuffer(); }
+    u32 renderFramebufferStride() const { return ge_.renderFramebufferStride(); }
     u32 lastNonBlackPixels() const { return ge_.lastNonBlackPixels(); }
     u32 lastTotalPixels() const { return ge_.lastTotalPixels(); }
+    u32 lastDisplayNonBlackPixels() const { return ge_.lastDisplayNonBlackPixels(); }
+    u32 lastRenderNonBlackPixels() const { return ge_.lastRenderNonBlackPixels(); }
+    u32 lastReadSource() const { return ge_.lastReadSource(); }
     u32 displaySetFrameBufCalls() const { return ge_.displaySetFrameBufCalls(); }
     u32 displaySetModeCalls() const { return ge_.displaySetModeCalls(); }
+    u64 clockMs() const { return context_.clock; }
+    size_t threadCount() const { return context_.threads.size(); }
+    u32 runnableThreadCount() const;
+    u32 sleepingThreadCount() const;
+    u32 waitingThreadCount() const;
+    std::string topApiCall() const;
 
     /**
      * Copies the picture the game drew into an RGBA buffer, one row
@@ -106,6 +120,7 @@ class GameRuntime {
     bool ready_ = false;
     std::string error_;
     u64 instructions_ = 0;
+    u64 clockRemainder_ = 0;
     u64 apiCallTotal_ = 0;
 };
 
